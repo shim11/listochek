@@ -9,8 +9,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
-import androidx.compose.runtime.getValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.vishnya.listochek.ListochekApplication
@@ -20,7 +19,7 @@ class MainActivity : ComponentActivity() {
         viewModelFactory {
             initializer {
                 val listochek = application as ListochekApplication
-                ShoppingListViewModel(listochek.shoppingListRepository)
+                ShoppingListViewModel(listochek.shoppingListRepository, createSavedStateHandle())
             }
         }
     }
@@ -28,13 +27,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val shoppingList = viewModel
 
         setContent {
-            val items by viewModel.items.collectAsStateWithLifecycle()
             val colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
 
             MaterialTheme(colorScheme = colorScheme) {
-                ShoppingListScreen(items)
+                ShoppingListScreen(shoppingList)
             }
         }
     }

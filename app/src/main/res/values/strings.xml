@@ -2,4 +2,36 @@
 <resources>
     <string name="app_name">Листочек</string>
     <string name="shopping_list_empty">Список покупок пока пуст.</string>
+    <string name="all_purchased">Все товары куплены.</string>
+    <string name="new_item">Добавить товар</string>
+    <string name="add_item">Добавить</string>
+    <string name="list_actions">Действия со списком</string>
+    <string name="drag_item">Изменить порядок: %1$s</string>
+    <string name="move_up">Переместить выше</string>
+    <string name="move_down">Переместить ниже</string>
+    <string name="share_list">Поделиться списком</string>
+    <string name="purchased_count">Куплено (%1$d)</string>
+    <string name="show_purchased">Показать купленные товары</string>
+    <string name="hide_purchased">Свернуть купленные товары</string>
+    <string name="edit_item">Редактировать товар</string>
+    <string name="mark_purchased">Отметить купленным</string>
+    <string name="return_to_list">Вернуть в список</string>
+    <string name="item_name">Название</string>
+    <string name="item_quantity">Кол-во</string>
+    <string name="item_unit">Единица</string>
+    <string name="item_note">Примечание</string>
+    <string name="item_metadata">Сведения о товаре</string>
+    <string name="item_local_author">Автор — вы</string>
+    <string name="item_created">Добавлено %1$s</string>
+    <string name="item_updated">Изменено %1$s</string>
+    <string name="save_item">Сохранить</string>
+    <string name="cancel">Отмена</string>
+    <string name="delete_item">Удалить товар</string>
+    <string name="undo">Отменить</string>
+    <string name="item_deleted">Товар удалён</string>
+    <string name="duplicate_active">«%1$s» уже в списке.</string>
+    <string name="duplicate_purchased">«%1$s» уже в купленных.</string>
+    <string name="restore_duplicate">«%1$s» уже добавлен. Удалённый товар не восстановлен.</string>
+    <string name="show_item">Показать</string>
+    <string name="save_error">Не удалось сохранить изменение. Попробуйте ещё раз.</string>
 </resources>
