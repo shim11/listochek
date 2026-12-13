@@ -6,9 +6,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
@@ -17,39 +20,55 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TooltipAnchorPosition
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
@@ -64,14 +83,37 @@ import com.vishnya.listochek.R
 import com.vishnya.listochek.data.ShoppingItem
 import com.vishnya.listochek.data.amount
 import com.vishnya.listochek.data.cleanItemName
+import com.vishnya.listochek.data.input.AdditionMode
+import com.vishnya.listochek.data.input.SpeechState
+import com.vishnya.listochek.data.input.VoiceOptions
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ShoppingListScreen(viewModel: ShoppingListViewModel) {
+internal fun ShoppingListScreen(
+    viewModel: ShoppingListViewModel,
+    settings: AppearanceSettings,
+    voiceSettings: VoiceSettings,
+    voiceOptions: VoiceOptions?,
+    speech: SpeechState,
+    onMicrophone: (VoiceOptions, Boolean) -> Unit,
+    onInterruptVoice: () -> Unit,
+    onAppSettings: () -> Unit,
+) {
+    var showAppearance by rememberSaveable { mutableStateOf(false) }
+    var showVoiceSettings by rememberSaveable { mutableStateOf(false) }
+    val preview by viewModel.purchasePreview.collectAsStateWithLifecycle()
+    val recording = speech.active
+    val addMode = voiceOptions?.addition ?: AdditionMode.Hybrid
     val items by viewModel.items.collectAsStateWithLifecycle()
     val draft by viewModel.draft.collectAsStateWithLifecycle()
     val notice by viewModel.notice.collectAsStateWithLifecycle()
     val editor by viewModel.editor.collectAsStateWithLifecycle()
     val pendingMove by viewModel.move.collectAsStateWithLifecycle()
+    val catalog by viewModel.catalog.collectAsStateWithLifecycle()
+    val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
+    val reveal by viewModel.reveal.collectAsStateWithLifecycle()
+    val listActionBusy by viewModel.listActionBusy.collectAsStateWithLifecycle()
+    val newSheetConfirmation by viewModel.newSheetConfirmation.collectAsStateWithLifecycle()
     val (active, purchased) = remember(items) { items.orEmpty().partition { !it.isPurchased } }
     var showPurchased by rememberSaveable { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
@@ -80,9 +122,27 @@ internal fun ShoppingListScreen(viewModel: ShoppingListViewModel) {
     val view = LocalView.current
     val keyboard = LocalSoftwareKeyboardController.current
     val inputFocus = remember { FocusRequester() }
+    val settingsScope = rememberCoroutineScope()
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    var restoreTextKeyboard by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(preview != null) {
+        if (preview != null) {
+            restoreTextKeyboard = preview?.source != null && keyboardVisible
+        } else if (restoreTextKeyboard) {
+            restoreTextKeyboard = false
+            withFrameNanos { }
+            inputFocus.requestFocus()
+            keyboard?.show()
+        }
+    }
 
     val noticeMessage = notice?.let { current ->
-        current.itemName?.let { stringResource(current.message, it) } ?: stringResource(current.message)
+        when {
+            current.itemName != null -> stringResource(current.message, current.itemName)
+            current.restoredCount != null ->
+                stringResource(current.message, current.restoredCount, current.skippedCount)
+            else -> stringResource(current.message)
+        }
     }
     val noticeAction = notice?.actionLabel?.let { stringResource(it) }
     LaunchedEffect(notice, noticeMessage, noticeAction) {
@@ -96,7 +156,7 @@ internal fun ShoppingListScreen(viewModel: ShoppingListViewModel) {
     }
 
     Scaffold(
-        modifier = Modifier.imePadding(),
+        modifier = Modifier.imePadding().then(if (showAppearance || showVoiceSettings) Modifier.clearAndSetSemantics {} else Modifier),
         snackbarHost = { SnackbarHost(snackbar) },
     ) { contentPadding ->
         Column(
@@ -114,11 +174,40 @@ internal fun ShoppingListScreen(viewModel: ShoppingListViewModel) {
                     style = MaterialTheme.typography.headlineSmall,
                     modifier = Modifier.weight(1f),
                 )
+                val newSheetLabel = stringResource(R.string.new_sheet)
+                TooltipBox(
+                    positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                    tooltip = { PlainTooltip { Text(newSheetLabel) } },
+                    state = rememberTooltipState(),
+                ) {
+                    IconButton(onClick = viewModel::startNewSheet, enabled = !listActionBusy && items.orEmpty().isNotEmpty()) {
+                        ShoppingListIcon(ListIcon.NoteAdd, newSheetLabel)
+                    }
+                }
                 Box {
                     IconButton(onClick = { showMenu = true }) {
                         ShoppingListIcon(ListIcon.More, stringResource(R.string.list_actions))
                     }
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.appearance)) },
+                            onClick = {
+                                showMenu = false
+                                keyboard?.hide()
+                                onInterruptVoice()
+                                showAppearance = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.voice_settings)) },
+                            enabled = voiceOptions != null,
+                            onClick = {
+                                showMenu = false
+                                keyboard?.hide()
+                                onInterruptVoice()
+                                showVoiceSettings = true
+                            },
+                        )
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.share_list)) },
                             enabled = active.isNotEmpty(),
@@ -135,39 +224,68 @@ internal fun ShoppingListScreen(viewModel: ShoppingListViewModel) {
                 }
             }
 
-            OutlinedTextField(
-                value = draft,
-                onValueChange = viewModel::changeDraft,
-                modifier = Modifier.fillMaxWidth().focusRequester(inputFocus),
-                placeholder = { Text(stringResource(R.string.new_item)) },
-                singleLine = true,
-                shape = MaterialTheme.shapes.medium,
-                keyboardOptions = KeyboardOptions(
-                    capitalization = KeyboardCapitalization.Sentences,
-                    imeAction = ImeAction.Done,
-                ),
-                keyboardActions = KeyboardActions(onDone = { viewModel.addItem() }),
-                trailingIcon = {
-                    IconButton(
-                        enabled = cleanItemName(draft).isNotEmpty(),
-                        onClick = {
-                            viewModel.addItem()
-                            inputFocus.requestFocus()
-                            keyboard?.show()
-                        },
-                    ) {
-                        ShoppingListIcon(ListIcon.Add, stringResource(R.string.add_item))
-                    }
-                },
-            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = viewModel::changeDraft,
+                    modifier = Modifier.weight(1f).focusRequester(inputFocus),
+                    placeholder = { Text(stringResource(R.string.new_item)) },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.medium,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { if (!recording) viewModel.addItem(mode = addMode) }),
+                    trailingIcon = {
+                        val label = stringResource(R.string.add_item)
+                        IconButton(
+                            modifier = Modifier.semantics { contentDescription = label },
+                            enabled = !recording && cleanItemName(draft).isNotEmpty(),
+                            onClick = { viewModel.addItem(mode = addMode) },
+                        ) {
+                            ShoppingListIcon(ListIcon.Add)
+                        }
+                    },
+                )
+                MicrophoneButton(speech, enabled = voiceOptions != null && preview == null && editor == null) {
+                    voiceOptions?.let { options -> onMicrophone(options, it) }
+                }
+            }
+            VoiceStatus(speech, onAppSettings)
+            if (!recording && cleanItemName(draft).isNotEmpty() && suggestions.products.isNotEmpty()) {
+                val latest = suggestions.text == draft
+                SuggestionChips(
+                    chips = suggestions.products.map { product ->
+                        SuggestionChip(product.productId, product.label, product.state,
+                            onClick = if (!latest) null else {
+                                {
+                                    viewModel.addItem(product)
+                                    inputFocus.requestFocus()
+                                    keyboard?.show()
+                                }
+                            })
+                    },
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    maxRows = 2,
+                )
+            }
             ShoppingItems(
                 active = active,
                 purchased = purchased,
                 loaded = items != null,
                 showPurchased = showPurchased,
                 onPurchasedSectionClick = { showPurchased = !showPurchased },
+                onClearPurchased = viewModel::clearPurchased,
+                clearPurchasedEnabled = !listActionBusy,
                 showDragHandles = true,
                 pendingMove = pendingMove,
+                reveal = reveal,
+                onRevealShown = viewModel::finishReveal,
                 onMove = viewModel::moveItem,
                 onToggle = { item ->
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -178,12 +296,37 @@ internal fun ShoppingListScreen(viewModel: ShoppingListViewModel) {
             )
         }
     }
+    if (showAppearance) AppearanceScreen(settings) { showAppearance = false }
+    if (showVoiceSettings && voiceOptions != null) VoiceSettingsScreen(voiceSettings, voiceOptions, settingsScope) {
+        showVoiceSettings = false
+    }
+    preview?.let { PurchasePreviewDialog(it, viewModel) }
+    LaunchedEffect(reveal) {
+        if (reveal?.wasPurchased == true) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+    }
+    newSheetConfirmation?.let { activeCount ->
+        AlertDialog(
+            onDismissRequest = viewModel::cancelNewSheet,
+            title = { Text(stringResource(R.string.new_sheet)) },
+            text = { Text(stringResource(R.string.new_sheet_confirmation, activeCount)) },
+            dismissButton = {
+                TextButton(onClick = viewModel::cancelNewSheet) { Text(stringResource(R.string.cancel)) }
+            },
+            confirmButton = {
+                TextButton(onClick = viewModel::startNewSheet) { Text(stringResource(R.string.start_new_sheet)) }
+            },
+        )
+    }
     editor?.let { state ->
         ShoppingItemEditor(
             state = state,
+            catalog = catalog,
             onDismiss = viewModel::closeEditor,
             onSave = viewModel::saveItem,
             onDelete = viewModel::deleteItem,
+            onRequestCatalogDeletion = viewModel::requestCatalogDeletion,
+            onCancelCatalogDeletion = viewModel::cancelCatalogDeletion,
+            onConfirmCatalogDeletion = viewModel::confirmCatalogDeletion,
             onRestore = {
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 viewModel.restorePurchasedFromEditor()
@@ -202,18 +345,21 @@ internal fun ShoppingItemRow(
     onEdit: (ShoppingItem) -> Unit,
     modifier: Modifier = Modifier,
     showDragHandle: Boolean = false,
+    preview: Boolean = false,
     moveActions: List<CustomAccessibilityAction> = emptyList(),
 ) {
     val toggleLabel = stringResource(
         if (item.isPurchased) R.string.return_to_list else R.string.mark_purchased,
     )
     val editLabel = stringResource(R.string.edit_item)
+    val size = LocalAppearance.current.size
+    val stacked = showDragHandle && with(LocalDensity.current) { size.title.toDp() > 28.dp }
     Column(modifier) {
         Box(Modifier.fillMaxWidth().heightIn(min = DragHandleSize)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(end = if (showDragHandle) DragHandleSize else 0.dp)
+                    .padding(end = if (showDragHandle && !stacked) DragHandleSize * 2 else 0.dp)
                     .heightIn(min = 56.dp)
                     .semantics {
                         toggleableState = if (item.isPurchased) ToggleableState.On else ToggleableState.Off
@@ -222,22 +368,36 @@ internal fun ShoppingItemRow(
                     .padding(start = 8.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Checkbox(checked = item.isPurchased, onCheckedChange = null)
+                Checkbox(checked = item.isPurchased, onCheckedChange = null,
+                    modifier = Modifier.align(Alignment.Top).padding(top = 10.dp))
                 ShoppingItemLabel(
                     item,
-                    modifier = Modifier.weight(1f).padding(start = 14.dp),
+                    modifier = Modifier.weight(1f).padding(start = if (stacked) 8.dp else 14.dp,
+                        top = if (stacked) DragHandleSize else 0.dp),
                     nameModifier = Modifier.combinedClickable(
                         onClickLabel = toggleLabel,
                         onLongClickLabel = editLabel,
                         onClick = { onToggle(item) },
-                        onLongClick = { onEdit(item) },
+                        onLongClick = if (preview) null else ({ onEdit(item) }),
                     ),
                 )
             }
             if (showDragHandle) {
                 val description = stringResource(R.string.drag_item, item.displayName)
+                // Действия доступны с первой строки даже у названия высотой в несколько экранов.
+                val action = Modifier.align(Alignment.TopEnd).padding(top = HandleInset)
+                val pencil = action.padding(end = DragHandleSize).size(DragHandleSize)
+                if (preview) {
+                    Box(pencil,
+                        contentAlignment = Alignment.Center) { ShoppingListIcon(ListIcon.Edit) }
+                } else IconButton(
+                    modifier = pencil,
+                    onClick = { onEdit(item) },
+                ) {
+                    ShoppingListIcon(ListIcon.Edit, stringResource(R.string.edit_named_item, item.displayName))
+                }
                 Box(
-                    modifier = Modifier.align(Alignment.CenterEnd).size(DragHandleSize).semantics {
+                    modifier = action.size(DragHandleSize).semantics {
                         contentDescription = description
                         customActions = moveActions
                     },
@@ -254,27 +414,30 @@ internal fun ShoppingItemRow(
 @Composable
 private fun ShoppingItemLabel(item: ShoppingItem, modifier: Modifier, nameModifier: Modifier) {
     val scheme = MaterialTheme.colorScheme
+    val size = LocalAppearance.current.size
     Column(modifier) {
         Text(
             text = item.displayName,
             modifier = nameModifier,
-            style = MaterialTheme.typography.bodyLarge,
+            style = MaterialTheme.typography.bodyLarge.copy(fontSize = size.title, lineHeight = size.title * 1.5f),
             color = if (item.isPurchased) scheme.onSurfaceVariant else scheme.onSurface,
             textDecoration = if (item.isPurchased) TextDecoration.LineThrough else TextDecoration.None,
         )
         val details = listOfNotNull(item.amount().ifEmpty { null }, item.note).joinToString(" · ")
         if (details.isNotEmpty()) {
-            Text(details, color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            Text(details, color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.copy(
+                fontSize = size.detail, lineHeight = size.detail * 1.4f,
+            ))
         }
     }
 }
 
-internal enum class ListIcon { Add, More, Drag, Up, Down, Delete }
+internal enum class ListIcon { Add, NoteAdd, More, Drag, Up, Down, Delete, Edit, Check, History, Microphone, Stop }
 
 @Composable
-internal fun ShoppingListIcon(icon: ListIcon, description: String? = null) {
-    val color = when (icon) {
-        ListIcon.Drag -> MaterialTheme.colorScheme.onSurfaceVariant
+internal fun ShoppingListIcon(icon: ListIcon, description: String? = null, tint: Color? = null) {
+    val color = tint ?: when (icon) {
+        ListIcon.Drag, ListIcon.Edit -> MaterialTheme.colorScheme.onSurfaceVariant
         ListIcon.Delete -> MaterialTheme.colorScheme.error
         else -> LocalContentColor.current
     }
@@ -291,6 +454,17 @@ internal fun ShoppingListIcon(icon: ListIcon, description: String? = null) {
             ListIcon.Add -> {
                 line(5, 12, 19, 12)
                 line(12, 5, 12, 19)
+            }
+            ListIcon.NoteAdd -> {
+                line(5, 3, 14, 3)
+                line(14, 3, 19, 8)
+                line(14, 3, 14, 8)
+                line(14, 8, 19, 8)
+                line(19, 8, 19, 21)
+                line(19, 21, 5, 21)
+                line(5, 21, 5, 3)
+                line(9, 14, 15, 14)
+                line(12, 11, 12, 17)
             }
             ListIcon.More -> for (y in 6..18 step 6) {
                 drawCircle(color, radius = 1.6f * unit, center = Offset(12 * unit, y * unit))
@@ -315,6 +489,35 @@ internal fun ShoppingListIcon(icon: ListIcon, description: String? = null) {
             ListIcon.Down -> {
                 line(7, 10, 12, 15)
                 line(12, 15, 17, 10)
+            }
+            ListIcon.Edit -> {
+                line(5, 19, 6, 14)
+                line(6, 14, 16, 4)
+                line(16, 4, 20, 8)
+                line(20, 8, 10, 18)
+                line(10, 18, 5, 19)
+                line(14, 6, 18, 10)
+            }
+            ListIcon.Check -> {
+                line(5, 12, 10, 17)
+                line(10, 17, 19, 7)
+            }
+            ListIcon.Microphone -> {
+                drawRoundRect(color, Offset(9 * unit, 2 * unit), Size(6 * unit, 13 * unit),
+                    CornerRadius(3 * unit), style = Stroke(stroke))
+                drawArc(color, 0f, 180f, false, Offset(6 * unit, 5 * unit),
+                    Size(12 * unit, 14 * unit), style = Stroke(stroke, cap = StrokeCap.Round))
+                line(12, 19, 12, 22)
+                line(9, 22, 15, 22)
+            }
+            ListIcon.Stop -> drawRoundRect(color, Offset(6 * unit, 6 * unit), Size(12 * unit, 12 * unit), CornerRadius(2 * unit))
+            ListIcon.History -> {
+                drawArc(color, 220f, 310f, false, Offset(4 * unit, 4 * unit),
+                    Size(16 * unit, 16 * unit), style = Stroke(stroke, cap = StrokeCap.Round))
+                line(4, 6, 4, 11)
+                line(4, 11, 9, 11)
+                line(12, 8, 12, 12)
+                line(12, 12, 16, 14)
             }
         }
     }

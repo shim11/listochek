@@ -20,17 +20,27 @@ internal interface ShoppingItemDao {
     @Query("SELECT * FROM shopping_items WHERE id = :id")
     suspend fun findById(id: String): ShoppingItemEntity?
 
+    @Query("SELECT * FROM shopping_items WHERE productId = :productId")
+    suspend fun itemsForProduct(productId: String): List<ShoppingItemEntity>
+
+    @Query("SELECT * FROM shopping_items WHERE :purchasedOnly = 0 OR isPurchased = 1 ORDER BY sortKey, rowid")
+    suspend fun itemsToClear(purchasedOnly: Boolean): List<ShoppingItemEntity>
+
     @Query("""
-        SELECT * FROM shopping_items WHERE nameKey = :nameKey
-        ORDER BY isPurchased, sortKey, rowid LIMIT 1
+        SELECT * FROM shopping_items
+        WHERE productId = :productId OR (nameKey = :nameKey AND (productId IS NULL OR :productId IS NULL))
+        ORDER BY isPurchased, sortKey, rowid
     """)
-    suspend fun findDuplicate(nameKey: String): ShoppingItemEntity?
+    suspend fun matchingItems(productId: String?, nameKey: String): List<ShoppingItemEntity>
 
-    @Query("SELECT * FROM shopping_items WHERE nameKey = :nameKey ORDER BY isPurchased, sortKey, rowid")
-    suspend fun findItemsWithName(nameKey: String): List<ShoppingItemEntity>
+    @Query("SELECT * FROM shopping_items WHERE productId IS NULL ORDER BY sortKey, rowid")
+    suspend fun unlinkedItems(): List<ShoppingItemEntity>
 
-    @Query("SELECT MAX(sortKey) FROM shopping_items")
-    suspend fun lastSortKey(): Long?
+    @Query("SELECT * FROM shopping_items WHERE isPurchased = 0 ORDER BY sortKey, rowid LIMIT 1")
+    suspend fun firstActiveItem(): ShoppingItemEntity?
+
+    @Query("SELECT MIN(sortKey) FROM shopping_items")
+    suspend fun firstSortKey(): Long?
 
     @Query("SELECT EXISTS(SELECT 1 FROM shopping_items WHERE sortKey = :sortKey)")
     suspend fun hasSortKey(sortKey: Long): Boolean
@@ -54,4 +64,10 @@ internal interface ShoppingItemDao {
 
     @Query("DELETE FROM shopping_items WHERE id = :id")
     suspend fun delete(id: String)
+
+    @Query("DELETE FROM shopping_items WHERE productId = :productId")
+    suspend fun deleteForProduct(productId: String)
+
+    @Query("DELETE FROM shopping_items WHERE :purchasedOnly = 0 OR isPurchased = 1")
+    suspend fun clearItems(purchasedOnly: Boolean)
 }

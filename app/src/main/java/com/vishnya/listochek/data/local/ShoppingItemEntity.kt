@@ -5,7 +5,7 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "shopping_items", indices = [Index("nameKey")])
+@Entity(tableName = "shopping_items", indices = [Index("nameKey"), Index("productId")])
 internal data class ShoppingItemEntity(
     @PrimaryKey val id: String,
     val displayName: String,
@@ -17,4 +17,6 @@ internal data class ShoppingItemEntity(
     @ColumnInfo(defaultValue = "0") val sortKey: Long,
     val createdAt: Long?,
     val updatedAt: Long?,
+    val productId: String? = null,
+    @ColumnInfo(defaultValue = "'other'") val categoryId: String = "other",
 )

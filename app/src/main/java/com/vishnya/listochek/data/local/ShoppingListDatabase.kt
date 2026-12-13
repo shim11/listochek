@@ -6,17 +6,50 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.vishnya.listochek.data.catalog.BuiltinCatalog
 import com.vishnya.listochek.data.itemNameKey
 
-@Database(entities = [ShoppingItemEntity::class], version = 2, exportSchema = true)
+@Database(
+    entities = [
+        ShoppingItemEntity::class, UserProduct::class, UserCategory::class,
+        UserAlias::class, ProductPreference::class,
+    ],
+    version = 3,
+    exportSchema = true,
+)
 internal abstract class ShoppingListDatabase : RoomDatabase() {
     abstract fun shoppingItemDao(): ShoppingItemDao
+    abstract fun userCatalogDao(): UserCatalogDao
+    internal lateinit var builtinCatalog: Lazy<BuiltinCatalog>
 
     companion object {
         fun open(context: Context, name: String = "listochek.db"): ShoppingListDatabase {
             return Room.databaseBuilder(context.applicationContext, ShoppingListDatabase::class.java, name)
-                .addMigrations(migration1To2)
+                .addMigrations(migration1To2, migration2To3)
                 .build()
+                .apply { builtinCatalog = lazy { BuiltinCatalog.load(context.applicationContext.assets) } }
+        }
+
+        private val migration2To3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE shopping_items ADD COLUMN productId TEXT")
+                db.execSQL("ALTER TABLE shopping_items ADD COLUMN categoryId TEXT NOT NULL DEFAULT 'other'")
+                db.execSQL("CREATE INDEX index_shopping_items_productId ON shopping_items (productId)")
+                db.execSQL("CREATE TABLE user_products (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL)")
+                db.execSQL("""
+                    CREATE TABLE user_categories (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, nameKey TEXT NOT NULL)
+                """.trimIndent())
+                db.execSQL("CREATE UNIQUE INDEX index_user_categories_nameKey ON user_categories (nameKey)")
+                db.execSQL("""
+                    CREATE TABLE user_aliases (nameKey TEXT NOT NULL PRIMARY KEY, productId TEXT NOT NULL, name TEXT NOT NULL)
+                """.trimIndent())
+                db.execSQL("""
+                    CREATE TABLE product_preferences (
+                        productId TEXT NOT NULL PRIMARY KEY, preferredName TEXT, categoryId TEXT,
+                        additions INTEGER NOT NULL, lastAddedAt INTEGER
+                    )
+                """.trimIndent())
+            }
         }
 
         private val migration1To2 = object : Migration(1, 2) {

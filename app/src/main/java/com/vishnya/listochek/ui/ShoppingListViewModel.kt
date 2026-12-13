@@ -1,28 +1,56 @@
 package com.vishnya.listochek.ui
 
 import android.util.Log
+import android.os.SystemClock
 import androidx.annotation.StringRes
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vishnya.listochek.R
+import com.vishnya.listochek.data.CatalogDeletion
+import com.vishnya.listochek.data.DeletedShoppingItem
 import com.vishnya.listochek.data.ItemWriteResult
+import com.vishnya.listochek.data.NewSheetResult
 import com.vishnya.listochek.data.ShoppingItem
 import com.vishnya.listochek.data.ShoppingListRepository
+import com.vishnya.listochek.data.PurchaseGroupResult
+import com.vishnya.listochek.data.catalog.AliasProblem
+import com.vishnya.listochek.data.input.AdditionMode
+import com.vishnya.listochek.data.input.PurchaseChoice
+import com.vishnya.listochek.data.input.DuplicateDecision
+import com.vishnya.listochek.data.input.PossibleDuplicate
+import com.vishnya.listochek.data.input.possiblePurchaseDuplicates
+import com.vishnya.listochek.data.input.PurchaseDraftRow
+import com.vishnya.listochek.data.input.PurchaseMatcher
+import com.vishnya.listochek.data.input.SpeechDraft
+import com.vishnya.listochek.data.input.requiresPreview
+import com.vishnya.listochek.data.catalog.CatalogEdits
+import com.vishnya.listochek.data.catalog.CatalogSnapshot
+import com.vishnya.listochek.data.catalog.ProductSuggestion
 import com.vishnya.listochek.data.cleanItemName
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
+@OptIn(ExperimentalCoroutinesApi::class)
 internal class ShoppingListViewModel(
     private val repository: ShoppingListRepository,
     private val savedState: SavedStateHandle,
+    private val diagnostics: DiagnosticLog? = null,
 ) : ViewModel() {
     val items: StateFlow<List<ShoppingItem>?> = repository.observeItems().stateIn(
         scope = viewModelScope,
@@ -32,6 +60,17 @@ internal class ShoppingListViewModel(
 
     val draft: StateFlow<String> = savedState.getStateFlow(DRAFT, "")
     private var draftRevision = 0
+    private val submitting = Mutex()
+    private var waitingSpeech: SpeechDraft? = null
+    private val mutablePreview = MutableStateFlow<PurchasePreview?>(null)
+    val purchasePreview = mutablePreview.asStateFlow()
+    val catalog = repository.observeCatalog().stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val suggestions = combine(draft, catalog, items, ::SuggestionQuery)
+        .mapLatest { (text, catalog, items) ->
+            SuggestionBatch(text, catalog?.suggest(text, items.orEmpty(), System.currentTimeMillis()).orEmpty())
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, SuggestionBatch("", emptyList()))
 
     private val mutableEditor = MutableStateFlow<ShoppingItemEditorState?>(null)
     val editor = mutableEditor.asStateFlow()
@@ -39,26 +78,233 @@ internal class ShoppingListViewModel(
     private val mutableNotice = MutableStateFlow<ShoppingListNotice?>(null)
     val notice = mutableNotice.asStateFlow()
 
+    private val mutableListActionBusy = MutableStateFlow(false)
+    val listActionBusy = mutableListActionBusy.asStateFlow()
+    private val mutableNewSheetConfirmation = MutableStateFlow<Int?>(null)
+    val newSheetConfirmation = mutableNewSheetConfirmation.asStateFlow()
+
     private val mutableMove = MutableStateFlow<ShoppingItemMove?>(null)
     val move = mutableMove.asStateFlow()
+    private val mutableReveal = MutableStateFlow<ShoppingItemReveal?>(null)
+    val reveal = mutableReveal.asStateFlow()
 
     fun changeDraft(text: String) {
         draftRevision++
         savedState[DRAFT] = text
     }
 
-    fun addItem() {
-        val name = cleanItemName(draft.value)
-        if (name.isEmpty()) return
-        // Освобождаем поле до ожидания Room, чтобы сразу принять следующий товар.
+    fun addItem(suggestion: ProductSuggestion? = null, mode: AdditionMode = AdditionMode.Hybrid) {
+        if (mutablePreview.value != null) return
+        if (suggestion != null && (suggestions.value.text != draft.value || suggestions.value.products.none {
+                it.productId == suggestion.productId && it.label == suggestion.label
+            })) return
+        val originalText = draft.value
+        if (cleanItemName(originalText).isEmpty()) return
         changeDraft("")
-        val submittedRevision = draftRevision
-        write(onFailure = {
-            if (submittedRevision == draftRevision) changeDraft(name)
-        }) {
-            val result = repository.addItem(name)
-            if (result is ItemWriteResult.Duplicate) showDuplicate(result.item)
+        val revision = draftRevision
+        val source = SubmittedText(originalText, revision)
+        write(onFailure = { restoreDraft(source) }) {
+            submitting.withLock {
+                if (suggestion != null) {
+                    val row = PurchaseDraftRow(suggestion.label, suggestion.label, productId = suggestion.productId)
+                    val preview = PurchasePreview(originalText, listOf(row), source, suggestion = true)
+                        .withPotentialDuplicates(items.first { it != null }.orEmpty())
+                    if (preview.potential.isNotEmpty()) {
+                        mutablePreview.value = preview
+                        restoreDraft(source)
+                    } else savePurchases(preview)
+                } else {
+                    analyze(originalText, mode, false, source)
+                }
+            }
         }
+    }
+
+    fun acceptSpeech(draft: SpeechDraft) {
+        write {
+            submitting.withLock {
+                if (mutablePreview.value == null) {
+                    analyze(draft.text, draft.options.addition, draft.review, null)
+                } else {
+                    waitingSpeech = draft
+                }
+            }
+        }
+    }
+
+    private suspend fun analyze(
+        text: String, mode: AdditionMode, voiceReview: Boolean, source: SubmittedText?,
+    ) {
+        val currentCatalog = catalog.first { it != null } ?: return
+        val rows = withContext(Dispatchers.Default) {
+            val logging = diagnostics?.enabled == true
+            val started = if (logging) SystemClock.elapsedRealtime() else 0L
+            if (logging) diagnostics.record("parser input=$text")
+            val parsed = PurchaseMatcher(currentCatalog, "ru-RU").analyze(text) { fragment, reason ->
+                if (logging) diagnostics.record("parser ignored=$fragment reason=$reason")
+            }
+            if (logging) {
+                diagnostics.record("parser durationMs=${SystemClock.elapsedRealtime() - started} positions=" +
+                    parsed.joinToString(" | ") { row ->
+                        "${row.name} ${row.quantity} ${row.unit} review=${row.needsReview}" +
+                            if (row.needsReview) " original=${row.original}" else ""
+                    })
+            }
+            parsed
+        }
+        if (rows.isEmpty()) {
+            mutableNotice.value = ShoppingListNotice(R.string.input_empty)
+            source?.let(::restoreDraft)
+            return
+        }
+        val preview = PurchasePreview(text, rows, source)
+            .withPotentialDuplicates(items.first { it != null }.orEmpty())
+        if (preview.potential.isNotEmpty() || mode.requiresPreview(rows, voiceReview)) {
+            if (mutablePreview.value == null) mutablePreview.value = preview
+            source?.let(::restoreDraft)
+        } else {
+            savePurchases(preview)
+        }
+    }
+
+    fun cancelPurchases() {
+        val preview = mutablePreview.value ?: return
+        if (!preview.saving) {
+            mutablePreview.value = null
+            processWaitingSpeech()
+        }
+    }
+
+    fun editPurchaseName(index: Int, name: String) {
+        val current = catalog.value ?: return
+        editPurchase(index) { row -> PurchaseMatcher(current, "ru-RU").editName(row, name) }
+    }
+
+    fun editPurchaseQuantity(index: Int, quantity: String) {
+        editPurchase(index) { row -> row.copy(quantity = quantity) }
+    }
+
+    fun editPurchaseUnit(index: Int, unit: String) {
+        editPurchase(index) { row -> row.copy(unit = unit) }
+    }
+
+    fun selectPurchase(index: Int, choice: PurchaseChoice) {
+        editPurchase(index) { row -> row.choose(choice) }
+    }
+
+    fun selectOwnPurchase(index: Int) {
+        editPurchase(index) { row -> row.chooseOwnName() }
+    }
+
+    fun includePurchase(index: Int, included: Boolean) {
+        editPurchase(index) { row -> row.copy(included = included) }
+    }
+
+    fun rememberPurchaseAlias(index: Int, remember: Boolean) {
+        editPurchase(index) { row -> row.copy(rememberAlias = remember) }
+    }
+
+    fun decidePurchaseDuplicate(index: Int, decision: DuplicateDecision) {
+        val preview = mutablePreview.value ?: return
+        if (preview.saving || preview.potential[index].isNullOrEmpty()) return
+        if (decision is DuplicateDecision.Merge && decision.target !in preview.availableTargets(index)) return
+        mutablePreview.value = preview.copy(decisions = preview.decisions + (index to decision))
+    }
+
+    private fun editPurchase(index: Int, update: (PurchaseDraftRow) -> PurchaseDraftRow) {
+        val preview = mutablePreview.value ?: return
+        if (preview.saving || index !in preview.rows.indices) return
+        val rows = preview.rows.toMutableList()
+        rows[index] = update(rows[index])
+        mutablePreview.value = preview.copy(rows = rows, decisions = preview.decisions - index,
+            error = null, conflictName = null).withPotentialDuplicates(items.value.orEmpty())
+    }
+
+    fun confirmPurchases() {
+        val preview = mutablePreview.value ?: return
+        if (!preview.canConfirm) return
+        mutablePreview.value = preview.copy(saving = true, error = null, conflictName = null)
+        write(showFailure = false, onFailure = {
+            mutablePreview.value = preview.copy(error = R.string.save_error)
+        }) {
+            submitting.withLock { savePurchases(preview) }
+        }
+    }
+
+    private suspend fun savePurchases(preview: PurchasePreview) {
+        val selected = preview.rows.filter(PurchaseDraftRow::included)
+        val result = try {
+            repository.addPurchases(preview.additions(), keepSuggestionLabel = preview.suggestion)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e("ShoppingList", "Could not save purchases", error)
+            preview.source?.let(::restoreDraft)
+            mutablePreview.value = preview.copy(saving = false, error = R.string.save_error)
+            return
+        }
+        when (result) {
+            is PurchaseGroupResult.DuplicateReview -> {
+                preview.source?.let(::restoreDraft)
+                mutablePreview.value = preview.copy(
+                    saving = false, potential = result.candidates, decisions = emptyMap(),
+                    error = R.string.input_duplicates_changed,
+                )
+            }
+            is PurchaseGroupResult.Conflict -> {
+                preview.source?.let(::restoreDraft)
+                val message = when (result.aliasProblem) {
+                    AliasProblem.CONFLICT -> R.string.input_alias_conflict
+                    AliasProblem.DUPLICATE -> R.string.input_alias_duplicate
+                    null -> R.string.input_catalog_changed
+                }
+                mutablePreview.value = preview.copy(saving = false, error = message, conflictName = result.name)
+            }
+            is PurchaseGroupResult.Saved -> {
+                val previous = mutablePreview.value
+                if (previous?.source === preview.source && previous?.original == preview.original) {
+                    mutablePreview.value = null
+                    if (preview.source != null && draft.value == preview.source.text) changeDraft("")
+                    processWaitingSpeech()
+                }
+                val saved = result.items
+                val wasPurchased = result.changes.any { it.before?.isPurchased == true }
+                val highlight = if (preview.source == null || selected.size > 1) saved.map { it.id }.toSet()
+                    else result.changes.filter { it.before != null }.map { it.after.id }.toSet()
+                mutableReveal.value = ShoppingItemReveal(
+                    saved.first().id, wasPurchased = wasPurchased, rows = saved, highlightIds = highlight,
+                )
+                if (result.showUndo || selected.size > 1) {
+                    mutableNotice.value = ShoppingListNotice(
+                        R.string.input_saved, R.string.undo, restoredCount = result.added, skippedCount = result.updated,
+                    ) {
+                        write {
+                            val undo = repository.undoPurchases(result)
+                            if (undo.listConflicts > 0 || undo.catalogConflicts > 0) {
+                                mutableNotice.value = ShoppingListNotice(
+                                    R.string.input_undo_conflicts,
+                                    restoredCount = undo.listConflicts, skippedCount = undo.catalogConflicts,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun processWaitingSpeech() {
+        val next = waitingSpeech ?: return
+        waitingSpeech = null
+        acceptSpeech(next)
+    }
+
+    private fun restoreDraft(source: SubmittedText) {
+        if (source.revision == draftRevision) changeDraft(source.text)
+    }
+
+    fun finishReveal(reveal: ShoppingItemReveal) {
+        if (mutableReveal.value === reveal) mutableReveal.value = null
     }
 
     fun openEditor(item: ShoppingItem) {
@@ -69,27 +315,64 @@ internal class ShoppingListViewModel(
         if (mutableEditor.value?.saving != true) mutableEditor.value = null
     }
 
-    fun saveItem(name: String, quantity: String, unit: String, note: String) {
+    fun saveItem(name: String, quantity: String, unit: String, note: String, edits: CatalogEdits) {
         val current = mutableEditor.value ?: return
         if (current.saving || cleanItemName(name).isEmpty()) return
-        mutableEditor.value = current.copy(saving = true, duplicate = null, saveFailed = false)
+        mutableEditor.value = current.copy(saving = true, duplicate = null, saveFailed = false, invalidAlias = null)
         write(
-            onFailure = { mutableEditor.value = current.copy(duplicate = null, saveFailed = true) },
+            onFailure = { mutableEditor.value = current.copy(duplicate = null, saveFailed = true, invalidAlias = null) },
             showFailure = false,
         ) {
-            when (val result = repository.editItem(current.item.id, name, quantity, unit, note)) {
+            when (val result = repository.editItem(current.item.id, name, quantity, unit, note, edits)) {
                 is ItemWriteResult.Duplicate -> {
                     mutableEditor.value = current.copy(duplicate = result.item, saveFailed = false)
                 }
+                is ItemWriteResult.InvalidAlias -> mutableEditor.value = current.copy(invalidAlias = result)
                 is ItemWriteResult.Saved, ItemWriteResult.Missing -> mutableEditor.value = null
+                is ItemWriteResult.Repeated -> error("Неожиданный результат редактирования")
             }
         }
     }
 
     fun clearEditorError() {
         val current = mutableEditor.value ?: return
-        if (current.duplicate != null || current.saveFailed) {
-            mutableEditor.value = current.copy(duplicate = null, saveFailed = false)
+        if (current.duplicate != null || current.saveFailed || current.invalidAlias != null || current.catalogDeleteFailed) {
+            mutableEditor.value = current.copy(
+                duplicate = null, saveFailed = false, invalidAlias = null, catalogDeleteFailed = false,
+            )
+        }
+    }
+
+    fun requestCatalogDeletion() {
+        val current = mutableEditor.value ?: return
+        val productId = current.item.productId ?: return
+        if (current.saving || catalog.value?.isUserProduct(productId) != true) return
+        mutableEditor.value = current.copy(saving = true, catalogDeleteFailed = false)
+        write(onFailure = { mutableEditor.value = current.copy(catalogDeleteFailed = true) }, showFailure = false) {
+            val deletion = repository.catalogDeletion(productId)
+            mutableEditor.value = current.copy(catalogDeletion = deletion, catalogDeleteFailed = deletion == null)
+        }
+    }
+
+    fun cancelCatalogDeletion() {
+        val current = mutableEditor.value ?: return
+        mutableEditor.value = current.copy(catalogDeletion = null)
+    }
+
+    fun confirmCatalogDeletion() {
+        val current = mutableEditor.value ?: return
+        val deletion = current.catalogDeletion ?: return
+        val editing = current.copy(catalogDeletion = null)
+        mutableEditor.value = editing.copy(saving = true)
+        write(
+            onFailure = { mutableEditor.value = editing.copy(catalogDeleteFailed = true) },
+            showFailure = false,
+        ) {
+            if (repository.deleteCatalogProduct(deletion.productId)) {
+                mutableEditor.value = null
+            } else {
+                mutableEditor.value = editing.copy(catalogDeleteFailed = true)
+            }
         }
     }
 
@@ -105,9 +388,60 @@ internal class ShoppingListViewModel(
                     write {
                         val result = repository.restoreItem(deleted)
                         if (result is ItemWriteResult.Duplicate) {
-                            showDuplicate(result.item, restoring = true)
+                            showRestoreDuplicate(result.item)
+                        } else if (result == ItemWriteResult.Missing) {
+                            mutableNotice.value = ShoppingListNotice(R.string.restore_unavailable)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    fun clearPurchased() {
+        writeListAction {
+            showGroupUndo(R.string.purchased_cleared, repository.clearPurchased())
+        }
+    }
+
+    fun startNewSheet() {
+        val confirmedActiveCount = mutableNewSheetConfirmation.value
+        mutableNewSheetConfirmation.value = null
+        writeListAction {
+            when (val result = repository.startNewSheet(confirmedActiveCount)) {
+                is NewSheetResult.ConfirmationRequired -> mutableNewSheetConfirmation.value = result.activeCount
+                is NewSheetResult.Cleared -> showGroupUndo(R.string.new_sheet, result.deleted)
+            }
+        }
+    }
+
+    fun cancelNewSheet() {
+        mutableNewSheetConfirmation.value = null
+    }
+
+    private fun writeListAction(operation: suspend () -> Unit) {
+        if (mutableListActionBusy.value) return
+        mutableListActionBusy.value = true
+        write {
+            try {
+                operation()
+            } finally {
+                mutableListActionBusy.value = false
+            }
+        }
+    }
+
+    private fun showGroupUndo(@StringRes message: Int, deleted: List<DeletedShoppingItem>) {
+        if (deleted.isEmpty()) return
+        mutableNotice.value = ShoppingListNotice(message, R.string.undo) {
+            write {
+                val result = repository.restoreItems(deleted)
+                if (result.restoredCount < deleted.size) {
+                    mutableNotice.value = ShoppingListNotice(
+                        R.string.restore_group_result,
+                        restoredCount = result.restoredCount,
+                        skippedCount = deleted.size - result.restoredCount,
+                    )
                 }
             }
         }
@@ -152,13 +486,8 @@ internal class ShoppingListViewModel(
         if (runAction) notice.action?.invoke()
     }
 
-    private fun showDuplicate(item: ShoppingItem, restoring: Boolean = false) {
-        val message = when {
-            restoring -> R.string.restore_duplicate
-            item.isPurchased -> R.string.duplicate_purchased
-            else -> R.string.duplicate_active
-        }
-        mutableNotice.value = ShoppingListNotice(message, R.string.show_item, item.displayName) {
+    private fun showRestoreDuplicate(item: ShoppingItem) {
+        mutableNotice.value = ShoppingListNotice(R.string.restore_duplicate, R.string.show_item, item.displayName) {
             items.value?.firstOrNull { it.id == item.id }?.let(::openEditor)
         }
     }
@@ -193,6 +522,68 @@ internal data class ShoppingItemEditorState(
     val duplicate: ShoppingItem? = null,
     val saving: Boolean = false,
     val saveFailed: Boolean = false,
+    val invalidAlias: ItemWriteResult.InvalidAlias? = null,
+    val catalogDeletion: CatalogDeletion? = null,
+    val catalogDeleteFailed: Boolean = false,
+)
+
+private data class SuggestionQuery(
+    val text: String,
+    val catalog: CatalogSnapshot?,
+    val items: List<ShoppingItem>?,
+)
+
+internal data class SuggestionBatch(val text: String, val products: List<ProductSuggestion>)
+
+internal data class SubmittedText(val text: String, val revision: Int)
+
+internal data class PurchasePreview(
+    val original: String,
+    val rows: List<PurchaseDraftRow>,
+    val source: SubmittedText?,
+    val saving: Boolean = false,
+    @field:StringRes val error: Int? = null,
+    val conflictName: String? = null,
+    val suggestion: Boolean = false,
+    val potential: Map<Int, List<PossibleDuplicate>> = emptyMap(),
+    val decisions: Map<Int, DuplicateDecision> = emptyMap(),
+) {
+    val count get() = rows.count(PurchaseDraftRow::included)
+    val canConfirm get() = !saving && count > 0 && rows.all { !it.included || it.valid } &&
+        potential.keys.all { index ->
+            when (val decision = decisions[index]) {
+                null -> false
+                DuplicateDecision.Separate -> true
+                is DuplicateDecision.Merge -> decision.target in availableTargets(index)
+            }
+        }
+
+    fun additions() = rows.mapIndexedNotNull { index, row ->
+        if (row.included && row.valid) row.toAddition()
+            .copy(previewIndex = index, duplicateDecision = decisions[index]) else null
+    }
+
+    fun availableTargets(index: Int) = potential[index].orEmpty().filter { candidate ->
+        decisions.none { (otherIndex, decision) ->
+            otherIndex != index && decision is DuplicateDecision.Merge &&
+                (decision.target == candidate || candidate.draftIndex == otherIndex)
+        }
+    }
+
+    fun withPotentialDuplicates(items: List<ShoppingItem>): PurchasePreview {
+        val choices = possiblePurchaseDuplicates(additions(), items)
+        return copy(potential = choices, decisions = decisions.filter { (index, decision) ->
+            index in choices && (decision !is DuplicateDecision.Merge || decision.target in choices[index].orEmpty())
+        })
+    }
+}
+
+internal class ShoppingItemReveal(
+    val id: String,
+    repeated: Boolean = false,
+    val wasPurchased: Boolean = false,
+    val rows: List<ShoppingItem> = emptyList(),
+    val highlightIds: Set<String> = if (repeated) setOf(id) else emptySet(),
 )
 
 internal data class ShoppingItemMove(val id: String, val targetId: String, val originalSortKey: Long)
@@ -201,5 +592,7 @@ internal class ShoppingListNotice(
     @field:StringRes val message: Int,
     @field:StringRes val actionLabel: Int? = null,
     val itemName: String? = null,
+    val restoredCount: Int? = null,
+    val skippedCount: Int = 0,
     val action: (() -> Unit)? = null,
 )

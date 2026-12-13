@@ -5,6 +5,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +18,8 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -28,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -45,8 +49,10 @@ import com.vishnya.listochek.R
 import com.vishnya.listochek.data.ShoppingItem
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 internal val DragHandleSize = 48.dp
+internal val HandleInset = 4.dp
 
 @Composable
 internal fun ShoppingItems(
@@ -55,8 +61,12 @@ internal fun ShoppingItems(
     loaded: Boolean,
     showPurchased: Boolean,
     onPurchasedSectionClick: () -> Unit,
+    onClearPurchased: () -> Unit,
+    clearPurchasedEnabled: Boolean,
     showDragHandles: Boolean,
     pendingMove: ShoppingItemMove?,
+    reveal: ShoppingItemReveal?,
+    onRevealShown: (ShoppingItemReveal) -> Unit,
     onMove: (ShoppingItem, String) -> Unit,
     onToggle: (ShoppingItem) -> Unit,
     onEdit: (ShoppingItem) -> Unit,
@@ -64,6 +74,7 @@ internal fun ShoppingItems(
 ) {
     val listState = rememberLazyListState()
     var drag by remember { mutableStateOf<ShoppingItemDrag?>(null) }
+    var highlight by remember { mutableStateOf<ShoppingItemReveal?>(null) }
     val pending = pendingMove?.takeIf { move ->
         active.any { it.id == move.id && it.sortKey == move.originalSortKey }
     }
@@ -76,10 +87,25 @@ internal fun ShoppingItems(
     val density = LocalDensity.current
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val handleWidth = with(density) { DragHandleSize.toPx() }
-    val dividerHeight = with(density) { 1.dp.toPx() }
+    val handleInset = with(density) { HandleInset.toPx() }
     val edge = with(density) { 56.dp.toPx() }
     val maxSpeed = with(density) { 840.dp.toPx() }
     val draggedId = drag?.id
+    val firstId = ordered.firstOrNull()?.id
+    val revealed = reveal?.let { firstId == it.id && ordered.take(it.rows.size) == it.rows } == true
+    LaunchedEffect(reveal, revealed) {
+        if (reveal == null || !revealed) return@LaunchedEffect
+        listState.scrollToItem(0)
+        highlight = reveal.takeIf { it.highlightIds.isNotEmpty() }
+        onRevealShown(reveal)
+    }
+
+    LaunchedEffect(highlight) {
+        if (highlight != null) {
+            delay(1_500) // Только длительность подсветки.
+            highlight = null
+        }
+    }
 
     LaunchedEffect(draggedId, showDragHandles, edge, maxSpeed) {
         if (!showDragHandles) {
@@ -125,14 +151,14 @@ internal fun ShoppingItems(
     }
 
     Box(
-        modifier.clipToBounds().pointerInput(listState, rtl, handleWidth, dividerHeight) {
+        modifier.clipToBounds().pointerInput(listState, rtl, handleWidth, handleInset) {
             // Обработчик живёт на списке, даже когда перетаскиваемая строка выходит за пределы экрана.
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 val inHandleColumn = if (rtl) down.position.x < handleWidth else down.position.x >= size.width - handleWidth
                 if (!allowDrag || !inHandleColumn || currentActive.size < 2) return@awaitEachGesture
                 val row = listState.layoutInfo.visibleItemsInfo.firstOrNull {
-                    val center = it.offset + (it.size - dividerHeight) / 2f
+                    val center = it.offset + handleInset + handleWidth / 2f
                     abs(down.position.y - center) <= handleWidth / 2f
                 } ?: return@awaitEachGesture
                 val item = currentActive.getOrNull(row.index)?.takeIf { it.id == row.key }
@@ -201,7 +227,10 @@ internal fun ShoppingItems(
                     }
                     ShoppingItemRow(
                         item, onToggle, onEdit,
-                        modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null),
+                        modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).then(
+                            if (highlight?.highlightIds?.contains(item.id) == true) Modifier.background(MaterialTheme.colorScheme.tertiaryContainer)
+                            else Modifier,
+                        ),
                         showDragHandle = showDragHandles,
                         moveActions = actions,
                     )
@@ -209,13 +238,21 @@ internal fun ShoppingItems(
             }
             if (purchased.isNotEmpty()) {
                 item(key = "purchased") {
-                    TextButton(onClick = onPurchasedSectionClick) {
-                        Text(stringResource(R.string.purchased_count, purchased.size))
-                        Spacer(Modifier.width(8.dp))
-                        ShoppingListIcon(
-                            if (showPurchased) ListIcon.Up else ListIcon.Down,
-                            stringResource(if (showPurchased) R.string.hide_purchased else R.string.show_purchased),
-                        )
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) {
+                            TextButton(onClick = onPurchasedSectionClick) {
+                                Text(stringResource(R.string.purchased_count, purchased.size), Modifier.weight(1f, fill = false))
+                                Spacer(Modifier.width(8.dp))
+                                ShoppingListIcon(
+                                    if (showPurchased) ListIcon.Up else ListIcon.Down,
+                                    stringResource(if (showPurchased) R.string.hide_purchased else R.string.show_purchased),
+                                )
+                            }
+                        }
+                        IconButton(onClick = onClearPurchased, enabled = clearPurchasedEnabled) {
+                            ShoppingListIcon(ListIcon.Delete, stringResource(R.string.clear_purchased),
+                                tint = if (clearPurchasedEnabled) null else LocalContentColor.current)
+                        }
                     }
                 }
                 if (showPurchased) {
