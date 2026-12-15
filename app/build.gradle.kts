@@ -16,10 +16,12 @@ android {
         applicationId = "com.vishnya.listochek"
         minSdk = 23
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.4.2"
+        versionCode = 12
+        versionName = "0.4.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+
+    sourceSets.getByName("androidTest").assets.srcDir("schemas")
 
     buildFeatures {
         compose = true

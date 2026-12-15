@@ -54,7 +54,8 @@ class MainActivity : ComponentActivity() {
     private val voice by lazy {
         SpeechSession(speechSourceOverride?.invoke(this) ?: AndroidSpeechSource(this), lifecycleScope,
             onDraft = { voiceTarget?.acceptSpeech(it) },
-            now = SystemClock::elapsedRealtime, log = (application as ListochekApplication).diagnostics::record)
+            now = SystemClock::elapsedRealtime, log = (application as ListochekApplication).diagnostics::record,
+            logging = { (application as ListochekApplication).diagnostics.enabled })
     }
     private val permissionHistory by lazy { getSharedPreferences("voice_permission", MODE_PRIVATE) }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->

@@ -1,0 +1,174 @@
+package com.vishnya.listochek.data.input
+
+import com.vishnya.listochek.data.catalog.BuiltinCatalog
+import com.vishnya.listochek.data.catalog.CatalogSettings
+import com.vishnya.listochek.data.catalog.CatalogSnapshot
+import com.vishnya.listochek.data.local.UserProduct
+import com.vishnya.listochek.data.local.VoiceCorrection
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Test
+
+class VoicePurchaseTest {
+    private val catalog = snapshot()
+
+    private fun parse(text: String) = PurchaseMatcher(catalog, "ru", "ru-RU").analyze(text)
+
+    @Test fun israeliProductsAndRealMisrecognitions() {
+        assertEquals(listOf("Хумус", "Тхина", "Лабане", "Котедж", "Джахнун"),
+            parse("Хумус, тхина, лабане, котедж, джахнун").map { it.name })
+        val snacks = parse("Две упаковки бамбы и пачку бисли")
+        assertEquals(listOf("2 уп.", "1 пач."), snacks.map { "${it.quantity} ${it.unit}" })
+        assertTrue(snacks.all { it.productId != null })
+        val separate = parse("хумус тхина лобаны котеч джахман")
+        assertEquals(5, separate.size)
+        assertEquals(listOf("лобаны", "котеч", "джахман"), separate.drop(2).map { it.original })
+        val errors = mapOf("хобус" to "Хумус", "хубус" to "Хумус", "ходос" to "Хумус",
+            "лобаны" to "Лабане", "лабине" to "Лабане", "котеч" to "Котедж", "джахман" to "Джахнун",
+            "джахнум" to "Джахнун", "джахан" to "Джахнун")
+        for ((input, label) in errors) {
+            val item = parse(input).single()
+            assertTrue("$input: $item", item.needsReview)
+            assertTrue("$input: ${item.options}", item.options.any { it.name == label })
+            assertEquals(input, item.chooseOwnName().name.lowercase())
+        }
+    }
+
+    @Test fun gluedAmountsKeepSpellingAndRespectCatalog() {
+        val spoken = parse("Полкило птитима и три питы")
+        assertEquals(listOf("Птитим", "Пита"), spoken.map { it.name })
+        val rows = parse("полкилоптитин и трипиты")
+        assertEquals(2, rows.size)
+        assertEquals("полкилоптитин", rows.first().original)
+        assertTrue(rows.first().options.any { it.name == "Птитим" })
+        assertEquals("0,5", rows.first().quantity)
+        assertEquals("Пита", rows.last().name)
+        assertEquals("3", rows.last().quantity)
+        for ((input, amount) in mapOf(
+            "двалитрамолока" to "2 л", "полкилояблок" to "0,5 кг", "трибанана" to "3",
+            "килограммпомидоров" to "1 кг", "пачкамасла" to "1 пач.",
+        )) {
+            val row = parse(input).single()
+            assertEquals("$input: $row", amount, "${row.quantity} ${row.unit}".trim())
+        }
+        val family = snapshot(listOf(UserProduct("user:1", "Трипиты")))
+        val exact = PurchaseMatcher(family, "ru", "ru-RU").analyze("трипиты").single()
+        assertEquals("user:1", exact.productId)
+        assertTrue(exact.quantity.isBlank())
+    }
+
+    @Test fun quantitiesUnitsAndPackageDetails() {
+        val cases = mapOf(
+            "Полкило помидоров" to "0,5 кг", "Полтора литра молока" to "1,5 л",
+            "Четверть килограмма сыра" to "0,25 кг", "Три четверти килограмма яблок" to "0,75 кг",
+            "Треть килограмма орехов" to "0,333 кг", "Два с половиной литра воды" to "2,5 л",
+            "Полтора десятка яиц" to "15 шт.", "Килограмма два картошки" to "2 кг",
+            "Литра три молока" to "3 л", "Граммов двести сыра" to "200 г",
+            "Штук пять яблок" to "5 шт.", "Пачки две масла" to "2 пач.",
+            "Три зубчика чеснока" to "3 зубч.", "Пучок петрушки" to "1 пуч.",
+            "Две головки чеснока" to "2 гол.", "Кочан капусты" to "1 кочан",
+            "Два рулона бумажных полотенец" to "2 рул.", "Тюбик зубной пасты" to "1 тюб.",
+            "Три плитки шоколада" to "3 плит.", "1.5 л молока" to "1,5 л", "1,5 л молока" to "1,5 л",
+        )
+        for ((text, expected) in cases) {
+            val rows = parse(text)
+            assertEquals("$text: $rows", 1, rows.size)
+            val row = rows.single()
+            assertEquals(text, expected, "${row.quantity} ${row.unit}")
+            assertTrue("$text: $row", row.valid)
+        }
+        assertEquals(listOf("1,5", "0,25"), parse("Полтора литра молока и четверть килограмма сыра").map { it.quantity })
+        assertEquals(listOf("зубч.", "пуч."), parse("Три зубчика чеснока и пучок петрушки").map { it.unit })
+        for ((text, expected) in mapOf(
+            "Две бутылки воды по полтора литра" to "2 бут. · По 1,5 л",
+            "Две пачки масла по двести грамм" to "2 пач. · По 200 г",
+            "Три упаковки молока по литру" to "3 уп. · По 1 л",
+            "Четыре банки тунца по 160 грамм" to "4 банк. · По 160 г",
+        )) {
+            val row = parse(text).single()
+            assertEquals("$text: $row", expected, "${row.quantity} ${row.unit} · ${row.note}")
+            assertTrue("$text: $row", row.valid)
+        }
+    }
+
+    @Test fun compoundNamesCharacteristicsAndSelfCorrections() {
+        val pairs = listOf(
+            "Оливковое масло и сливочное масло", "Кофе без кофеина и кофе в зёрнах",
+            "Тунец в собственном соку и тунец в масле", "Мука для пиццы и мука для блинов",
+            "Молоко три процента и сливки пятнадцать процентов", "Красное сухое вино и белое полусладкое вино",
+            "Жидкое мыло для рук и гель для душа", "Севен ап и кока-кола зеро",
+        )
+        for (pair in pairs) {
+            val rows = parse(pair)
+            assertEquals("$pair: $rows", 2, rows.size)
+            assertTrue("$pair: $rows", rows.all { it.valid })
+            assertNotEquals(rows[0].name, rows[1].name)
+        }
+        assertEquals("Витамин Б12", parse("Витамин Б12").single().name)
+        assertEquals("Шоколад 75%", parse("Шоколад семьдесят пять процентов").single().name)
+        assertEquals("Категория С1", parse("Десять яиц категории С1").single().note)
+        assertEquals("Категория С1", parse("10 яиц категории C1").single().note)
+        assertEquals("Желательно черри", parse("Помидоры, желательно черри").single().note)
+        assertEquals("Желательно не очень солёный", parse("Сыр, желательно не очень солёный").single().note)
+        assertEquals("Не белый", parse("Хлеб, только не белый").single().note)
+        for (text in listOf("Молоко, ой, нет, кефир", "Два литра молока, хотя нет, три литра", "Хлеб, только не белый")) {
+            val row = parse(text).single()
+            assertTrue(row.needsReview)
+            assertTrue(row.original.contains("не"))
+        }
+        assertEquals(1, parse("африканский фиолетовый страус").size)
+    }
+
+    @Test fun openingsAndDuplicates() {
+        for (opening in listOf("Так, ну ещё нам нужно купить", "Пожалуйста, добавь", "Добавь в список",
+            "Нам ещё понадобится", "Надо не забыть купить", "Запиши, пожалуйста", "Давай ещё купим")) {
+            assertEquals(opening, listOf("Молоко", "Хлеб"), parse("$opening молоко и хлеб").map { it.name })
+        }
+        assertEquals(listOf("1", "3"), parse("Пожалуйста, добавь килограмм яблок и три груши").map { it.quantity })
+        assertEquals(1, parse("Картошка, картофель").map { it.productId }.distinct().size)
+        assertEquals(listOf("Молоко 1%", "Молоко 3%"), parse("Молоко один процент, молоко три процента").map { it.name })
+        assertEquals(listOf("2", "3"), parse("Два литра молока, три литра молока").map { it.quantity })
+        assertEquals(5, parse("Молоко, хлеб, молоко, яйца, хлеб").size)
+    }
+
+    @Test fun correctionIsVoiceOnlyAndExactOwnersTakePriority() {
+        val initial = parse("Хобус").single()
+        val chosen = initial.choose(initial.options.first { it.name == "Хумус" })
+        assertNotNull(chosen.toAddition().voiceCorrection)
+        assertNull(chosen.copy(rememberVoice = false).toAddition().voiceCorrection)
+        assertNull(initial.chooseOwnName().toAddition().voiceCorrection)
+        val saved = VoiceCorrection("ru-RU", "хобус", "Хобус", requireNotNull(chosen.productId), 1, "first")
+        val corrections = listOf(saved)
+        assertEquals("Хумус", PurchaseMatcher(catalog, "ru", "ru-RU", corrections).analyze("Хобус").single().name)
+        assertNull(PurchaseMatcher(catalog, "ru", "ru-RU", corrections).analyze("Хубус").single().productId)
+        assertNull(PurchaseMatcher(catalog, "ru", "en-US", corrections).analyze("Хобус").single().productId)
+        assertNull(PurchaseMatcher(catalog, "ru", corrections = corrections).analyze("Хобус").single().productId)
+        val withExisting = snapshot(listOf(UserProduct("user:1", "Хобус")))
+        val exact = PurchaseMatcher(withExisting, "ru", "ru-RU", corrections).analyze("Хобус").single()
+        assertEquals("user:1", exact.options.first().productId)
+        assertNull(exact.voiceSpelling)
+        assertTrue(exact.options.any { it.name == "Хумус" })
+    }
+
+    @Test fun recognitionKeepsPrimaryAndProtectsQuantities() {
+        val draft = SpeechDraft("хобус", VoiceOptions(), false, variants = listOf(
+            SpeechVariants(0, listOf(SpeechAlternative("хобус"), SpeechAlternative("хумус", .9f))),
+        ))
+        val result = PurchaseMatcher(catalog, "ru", "ru-RU").recognize(draft)
+        assertEquals("Хумус", result.rows.single().name)
+        assertEquals("хобус", result.originalRows?.single()?.original)
+        val text = "две бутылки воды по полтора литра"
+        val alternative = SpeechVariants(0, listOf(SpeechAlternative(text), SpeechAlternative("вода", 1f)))
+        val preserved = PurchaseMatcher(catalog, "ru", "ru-RU").recognize(draft.copy(
+            text = text, parts = listOf(text), variants = listOf(alternative)))
+        assertEquals("По 1,5 л", preserved.rows.single().note)
+        assertNull(preserved.originalRows)
+    }
+
+    private fun snapshot(users: List<UserProduct> = emptyList()) =
+        CatalogSnapshot(builtin, CatalogSettings(), users, emptyList(), emptyList(), emptyList())
+
+    companion object {
+        private val builtin = BuiltinCatalog.read { File("src/main/assets/catalog", it).readLines() }
+    }
+}

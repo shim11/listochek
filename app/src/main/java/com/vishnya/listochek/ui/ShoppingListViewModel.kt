@@ -23,6 +23,12 @@ import com.vishnya.listochek.data.input.possiblePurchaseDuplicates
 import com.vishnya.listochek.data.input.PurchaseDraftRow
 import com.vishnya.listochek.data.input.PurchaseMatcher
 import com.vishnya.listochek.data.input.SpeechDraft
+import com.vishnya.listochek.data.input.NoteReview
+import com.vishnya.listochek.data.input.VoiceRecognition
+import com.vishnya.listochek.data.input.recognize
+import com.vishnya.listochek.data.local.VoiceCorrection
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import com.vishnya.listochek.data.input.requiresPreview
 import com.vishnya.listochek.data.catalog.CatalogEdits
 import com.vishnya.listochek.data.catalog.CatalogSnapshot
@@ -64,6 +70,13 @@ internal class ShoppingListViewModel(
     private var waitingSpeech: SpeechDraft? = null
     private val mutablePreview = MutableStateFlow<PurchasePreview?>(null)
     val purchasePreview = mutablePreview.asStateFlow()
+    val voiceCorrections = repository.observeVoiceCorrections()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    fun deleteVoiceCorrection(entry: VoiceCorrection) {
+        write { repository.deleteVoiceCorrection(entry) }
+    }
+
     val catalog = repository.observeCatalog().stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val suggestions = combine(draft, catalog, items, ::SuggestionQuery)
         .mapLatest { (text, catalog, items) ->
@@ -124,7 +137,7 @@ internal class ShoppingListViewModel(
         write {
             submitting.withLock {
                 if (mutablePreview.value == null) {
-                    analyze(draft.text, draft.options.addition, draft.review, null)
+                    analyze(draft.text, draft.options.addition, draft.review, null, draft)
                 } else {
                     waitingSpeech = draft
                 }
@@ -133,33 +146,44 @@ internal class ShoppingListViewModel(
     }
 
     private suspend fun analyze(
-        text: String, mode: AdditionMode, voiceReview: Boolean, source: SubmittedText?,
+        text: String, mode: AdditionMode, voiceReview: Boolean, source: SubmittedText?, speech: SpeechDraft? = null,
     ) {
         val currentCatalog = catalog.first { it != null } ?: return
-        val rows = withContext(Dispatchers.Default) {
+        val currentItems = items.first { it != null }.orEmpty()
+        val corrections = if (speech != null) repository.observeVoiceCorrections().first() else emptyList()
+        val analyzed = withContext(Dispatchers.Default) {
             val logging = diagnostics?.enabled == true
             val started = if (logging) SystemClock.elapsedRealtime() else 0L
             if (logging) diagnostics.record("parser input=$text")
-            val parsed = PurchaseMatcher(currentCatalog, "ru-RU").analyze(text) { fragment, reason ->
-                if (logging) diagnostics.record("parser ignored=$fragment reason=$reason")
-            }
+            val trace = if (logging) diagnostics?.let { logger -> { message: String -> logger.record("parser $message") } }
+                else null
+            val context = currentCoroutineContext()
+            val matcher = PurchaseMatcher(currentCatalog, "ru-RU", speech?.options?.language, corrections,
+                currentItems.filterNot { it.isPurchased }.mapNotNull { it.productId }.toSet(), trace,
+                checkCancelled = context::ensureActive)
+            val result = if (speech == null) VoiceRecognition(
+                matcher.analyze(text) { fragment, reason -> trace?.invoke("ignored=$fragment reason=$reason") }, text,
+            ) else matcher.recognize(speech, trace)
             if (logging) {
                 diagnostics.record("parser durationMs=${SystemClock.elapsedRealtime() - started} positions=" +
-                    parsed.joinToString(" | ") { row ->
-                        "${row.name} ${row.quantity} ${row.unit} review=${row.needsReview}" +
+                    result.rows.joinToString(" | ") { row ->
+                        "${row.name} ${row.quantity} ${row.unit} ${row.note} review=${row.needsReview}" +
                             if (row.needsReview) " original=${row.original}" else ""
                     })
             }
-            parsed
+            result
         }
+        val rows = analyzed.rows
         if (rows.isEmpty()) {
             mutableNotice.value = ShoppingListNotice(R.string.input_empty)
             source?.let(::restoreDraft)
             return
         }
-        val preview = PurchasePreview(text, rows, source)
-            .withPotentialDuplicates(items.first { it != null }.orEmpty())
-        if (preview.potential.isNotEmpty() || mode.requiresPreview(rows, voiceReview)) {
+        val preview = PurchasePreview(text, rows, source, recognition = analyzed.takeIf { it.originalRows != null })
+            .withPotentialDuplicates(currentItems)
+        if (preview.potential.isNotEmpty() || preview.recognition != null || mode.requiresPreview(rows, voiceReview)) {
+            if (diagnostics?.enabled == true) diagnostics.record("parser preview mode=$mode dictation=$voiceReview " +
+                "unresolved=${rows.count { !it.valid }} alternative=${preview.recognition != null} duplicates=${preview.potential.size}")
             if (mutablePreview.value == null) mutablePreview.value = preview
             source?.let(::restoreDraft)
         } else {
@@ -186,6 +210,37 @@ internal class ShoppingListViewModel(
 
     fun editPurchaseUnit(index: Int, unit: String) {
         editPurchase(index) { row -> row.copy(unit = unit) }
+    }
+
+    fun editPurchaseNote(index: Int, value: String) {
+        editPurchase(index) { row -> row.copy(note = value) }
+    }
+
+    fun rememberVoiceCorrection(index: Int, remember: Boolean) {
+        editPurchase(index) { row -> row.copy(rememberVoice = remember) }
+    }
+
+    fun acceptPurchaseReview(index: Int) {
+        editPurchase(index) { row -> row.copy(needsReview = false) }
+    }
+
+    fun useSpeechTranscript(useOriginal: Boolean) {
+        val preview = mutablePreview.value ?: return
+        val recognition = preview.recognition ?: return
+        if (preview.saving || useOriginal == preview.usingOriginal) return
+        mutablePreview.value = preview.copy(
+            rows = if (useOriginal) requireNotNull(recognition.originalRows) else recognition.rows,
+            usingOriginal = useOriginal, decisions = emptyMap(), noteConflicts = emptyMap(),
+            reviewedNotes = emptyMap(), error = null, conflictName = null,
+        ).withPotentialDuplicates(items.value.orEmpty())
+    }
+
+    fun approvePurchaseNote(index: Int) {
+        val preview = mutablePreview.value ?: return
+        val note = preview.noteConflicts[index] ?: return
+        if (!preview.saving) mutablePreview.value = preview.copy(
+            noteConflicts = preview.noteConflicts - index, reviewedNotes = preview.reviewedNotes + (index to note),
+        )
     }
 
     fun selectPurchase(index: Int, choice: PurchaseChoice) {
@@ -217,7 +272,7 @@ internal class ShoppingListViewModel(
         val rows = preview.rows.toMutableList()
         rows[index] = update(rows[index])
         mutablePreview.value = preview.copy(rows = rows, decisions = preview.decisions - index,
-            error = null, conflictName = null).withPotentialDuplicates(items.value.orEmpty())
+            noteConflicts = emptyMap(), reviewedNotes = emptyMap(), error = null, conflictName = null).withPotentialDuplicates(items.value.orEmpty())
     }
 
     fun confirmPurchases() {
@@ -250,6 +305,12 @@ internal class ShoppingListViewModel(
                     saving = false, potential = result.candidates, decisions = emptyMap(),
                     error = R.string.input_duplicates_changed,
                 )
+            }
+            is PurchaseGroupResult.NoteConflict -> {
+                preview.source?.let(::restoreDraft)
+                mutablePreview.value = preview.copy(saving = false,
+                    noteConflicts = preview.noteConflicts + (result.index to result.note))
+                if (diagnostics?.enabled == true) diagnostics.record("parser preview reason=conflicting notes")
             }
             is PurchaseGroupResult.Conflict -> {
                 preview.source?.let(::restoreDraft)
@@ -547,9 +608,13 @@ internal data class PurchasePreview(
     val suggestion: Boolean = false,
     val potential: Map<Int, List<PossibleDuplicate>> = emptyMap(),
     val decisions: Map<Int, DuplicateDecision> = emptyMap(),
+    val noteConflicts: Map<Int, NoteReview> = emptyMap(),
+    val reviewedNotes: Map<Int, NoteReview> = emptyMap(),
+    val recognition: VoiceRecognition? = null,
+    val usingOriginal: Boolean = false,
 ) {
     val count get() = rows.count(PurchaseDraftRow::included)
-    val canConfirm get() = !saving && count > 0 && rows.all { !it.included || it.valid } &&
+    val canConfirm get() = !saving && count > 0 && noteConflicts.isEmpty() && rows.all { !it.included || it.valid } &&
         potential.keys.all { index ->
             when (val decision = decisions[index]) {
                 null -> false
@@ -560,7 +625,7 @@ internal data class PurchasePreview(
 
     fun additions() = rows.mapIndexedNotNull { index, row ->
         if (row.included && row.valid) row.toAddition()
-            .copy(previewIndex = index, duplicateDecision = decisions[index]) else null
+            .copy(previewIndex = index, duplicateDecision = decisions[index], reviewedNote = reviewedNotes[index]) else null
     }
 
     fun availableTargets(index: Int) = potential[index].orEmpty().filter { candidate ->

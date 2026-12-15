@@ -12,22 +12,36 @@ import com.vishnya.listochek.data.itemNameKey
 @Database(
     entities = [
         ShoppingItemEntity::class, UserProduct::class, UserCategory::class,
-        UserAlias::class, ProductPreference::class,
+        UserAlias::class, ProductPreference::class, VoiceCorrection::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 internal abstract class ShoppingListDatabase : RoomDatabase() {
     abstract fun shoppingItemDao(): ShoppingItemDao
     abstract fun userCatalogDao(): UserCatalogDao
+    abstract fun voiceCorrectionDao(): VoiceCorrectionDao
     internal lateinit var builtinCatalog: Lazy<BuiltinCatalog>
 
     companion object {
         fun open(context: Context, name: String = "listochek.db"): ShoppingListDatabase {
             return Room.databaseBuilder(context.applicationContext, ShoppingListDatabase::class.java, name)
-                .addMigrations(migration1To2, migration2To3)
+                .addMigrations(migration1To2, migration2To3, migration3To4)
                 .build()
                 .apply { builtinCatalog = lazy { BuiltinCatalog.load(context.applicationContext.assets) } }
+        }
+
+        private val migration3To4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE voice_corrections (
+                        language TEXT NOT NULL, spellingKey TEXT NOT NULL, spelling TEXT NOT NULL,
+                        productId TEXT NOT NULL, updatedAt INTEGER NOT NULL, revision TEXT NOT NULL,
+                        PRIMARY KEY (language, spellingKey)
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX index_voice_corrections_productId ON voice_corrections (productId)")
+            }
         }
 
         private val migration2To3 = object : Migration(2, 3) {

@@ -345,6 +345,12 @@ internal fun ShoppingItemEditor(
                                     },
                                     modifier = Modifier.weight(1f).editorInput(EditorInput.Unit),
                                     label = { Text(stringResource(R.string.item_unit)) },
+                                    trailingIcon = {
+                                        MeasureUnitMenu(unit, enabled, compact = true) {
+                                            unit = it
+                                            onChange()
+                                        }
+                                    },
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                                 )

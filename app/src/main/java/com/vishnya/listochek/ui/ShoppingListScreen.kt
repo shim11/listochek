@@ -297,7 +297,7 @@ internal fun ShoppingListScreen(
         }
     }
     if (showAppearance) AppearanceScreen(settings) { showAppearance = false }
-    if (showVoiceSettings && voiceOptions != null) VoiceSettingsScreen(voiceSettings, voiceOptions, settingsScope) {
+    if (showVoiceSettings && voiceOptions != null) VoiceSettingsScreen(voiceSettings, voiceOptions, settingsScope, viewModel) {
         showVoiceSettings = false
     }
     preview?.let { PurchasePreviewDialog(it, viewModel) }

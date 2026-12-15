@@ -1,5 +1,10 @@
 package com.vishnya.listochek.data
 
+import com.vishnya.listochek.data.input.NoteReview
+import com.vishnya.listochek.data.input.NewVoiceCorrection
+import com.vishnya.listochek.data.input.conflictingPurchaseNotes
+import com.vishnya.listochek.data.input.mergePurchaseNotes
+import com.vishnya.listochek.data.local.VoiceCorrection
 import androidx.room.withTransaction
 import com.vishnya.listochek.data.catalog.AliasProblem
 import com.vishnya.listochek.data.catalog.AliasValidation
@@ -62,6 +67,12 @@ internal class ShoppingListRepository(
 ) {
     private val dao = database.shoppingItemDao()
     private val catalogDao = database.userCatalogDao()
+    private val corrections = database.voiceCorrectionDao()
+
+    fun observeVoiceCorrections(): Flow<List<VoiceCorrection>> = corrections.observeAll()
+
+    suspend fun deleteVoiceCorrection(entry: VoiceCorrection) =
+        corrections.delete(entry.language, entry.spellingKey, entry.revision)
     private val initialization = Mutex()
     private var initialized = false
 
@@ -128,11 +139,17 @@ internal class ShoppingListRepository(
                 val catalog = catalog()
                 val merged = linkedMapOf<String, PurchaseAddition>()
                 val aliases = mutableMapOf<String, MutableList<String>>()
+                val voiceRequests = mutableMapOf<String, MutableList<NewVoiceCorrection>>()
                 for ((index, addition) in additions.withIndex()) {
                     val name = cleanItemName(addition.name)
                     require(name.isNotEmpty())
                     val selected = addition.productId?.takeIf(catalog::containsProduct)
                     val owners = catalog.inputOwners(name)
+                    val learned = addition.appliedCorrection
+                    if (learned != null && (catalog.inputOwners(learned.spelling).isNotEmpty() ||
+                            corrections.get(learned.language, learned.spellingKey) != learned)) {
+                        throw PurchaseConflict(PurchaseGroupResult.Conflict(learned.spelling))
+                    }
                     if (!keepSuggestionLabel &&
                         (addition.productId != null && selected == null ||
                             addition.useOwnName && owners.size == 1 ||
@@ -147,6 +164,7 @@ internal class ShoppingListRepository(
                     }?.key ?: purchaseNameKey(name)
                     merged[key] = merged[key]?.let { mergePurchases(it, normalized) } ?: normalized
                     addition.alias?.let { aliases.getOrPut(key) { mutableListOf() }.add(it) }
+                    addition.voiceCorrection?.let { voiceRequests.getOrPut(key) { mutableListOf() }.add(it) }
                 }
                 val oldPreferences = catalogDao.preferences().associateBy { it.productId }
                 val originalRows = dao.itemsToClear(purchasedOnly = false)
@@ -173,6 +191,7 @@ internal class ShoppingListRepository(
                 val reservedNames = merged.values.groupBy { itemNameKey(it.name) }
                 val stagedAliases = mutableMapOf<String, String>()
                 val changes = mutableListOf<PurchaseChange>()
+                val voiceChanges = linkedMapOf<Pair<String, String>, VoiceCorrectionChange>()
                 for (purchase in planned) {
                     val (key, addition, replacement) = purchase
                     val nameKey = itemNameKey(addition.name)
@@ -180,6 +199,7 @@ internal class ShoppingListRepository(
                     val label = when {
                         keepSuggestionLabel -> catalog.preferredUserName(selected) ?: addition.name
                         addition.explicitName -> addition.name
+                        addition.voiceLabel != null -> addition.voiceLabel
                         else -> selected?.let { catalog.inputLabel(it, addition.name) } ?: addition.name
                     }
                     val labeledAddition = addition.copy(name = label)
@@ -197,6 +217,12 @@ internal class ShoppingListRepository(
                                 labeledAddition.exactMatch(it.productId, it.displayName)
                         }.minByOrNull { it.isPurchased }
                     }
+                    val noteCheck = NoteReview(duplicate?.note, addition.note)
+                    if (conflictingPurchaseNotes(noteCheck.existing, noteCheck.incoming) &&
+                        addition.reviewedNote != noteCheck) {
+                        throw PurchaseConflict(PurchaseGroupResult.NoteConflict(addition.previewIndex, noteCheck))
+                    }
+                    val nextNote = if (addition.note == null) duplicate?.note else mergePurchaseNotes(duplicate?.note, addition.note)
                     val created = if (selected == null && (duplicate?.productId == null || replacement != null)) {
                         UserProduct("user:${UUID.randomUUID()}", addition.name).also { catalogDao.insert(it) }
                     } else null
@@ -220,6 +246,24 @@ internal class ShoppingListRepository(
                             }
                         }
                     }
+                    for (request in voiceRequests[key].orEmpty().distinct()) {
+                        if (request.productId != productId || !catalog.containsProduct(productId)) continue
+                        val spelling = cleanItemName(request.spelling)
+                        val spellingKey = itemNameKey(spelling)
+                        if (catalog.inputOwners(spelling).isNotEmpty() || spellingKey in reservedNames) {
+                            throw PurchaseConflict(PurchaseGroupResult.Conflict(spelling))
+                        }
+                        val lookup = request.language to spellingKey
+                        val staged = voiceChanges[lookup]
+                        if (staged != null && staged.after.productId != productId) {
+                            throw PurchaseConflict(PurchaseGroupResult.Conflict(spelling))
+                        }
+                        val previous = if (staged != null) staged.before else corrections.get(request.language, spellingKey)
+                        val entry = VoiceCorrection(request.language, spellingKey, spelling, productId,
+                            now, UUID.randomUUID().toString())
+                        corrections.save(entry)
+                        voiceChanges[lookup] = VoiceCorrectionChange(previous, entry)
+                    }
                     val placement = if (planned.size == 1 && duplicate != null &&
                         (firstActive == null || firstActive.id == duplicate.id)) duplicate.sortKey else sortKey
                     sortKey++
@@ -229,18 +273,18 @@ internal class ShoppingListRepository(
                     val row = if (duplicate == null) {
                         ShoppingItemEntity(
                             id = UUID.randomUUID().toString(), displayName = label, nameKey = labelKey,
-                            quantity = nextQuantity, unit = nextUnit, note = null, isPurchased = false,
+                            quantity = nextQuantity, unit = nextUnit, note = nextNote, isPurchased = false,
                             sortKey = placement, createdAt = now, updatedAt = now, productId = productId,
                             categoryId = catalog.categoryId(productId),
                         ).also { dao.insert(it) }
                     } else {
                         duplicate.copy(
-                            isPurchased = false, sortKey = placement, quantity = nextQuantity, unit = nextUnit,
+                            isPurchased = false, sortKey = placement, quantity = nextQuantity, unit = nextUnit, note = nextNote,
                             displayName = if (replacement == null) duplicate.displayName else label,
                             nameKey = if (replacement == null) duplicate.nameKey else labelKey,
                             productId = productId,
                             updatedAt = if (replacement != null || duplicate.isPurchased || duplicate.quantity != nextQuantity ||
-                                duplicate.unit != nextUnit) now else duplicate.updatedAt,
+                                duplicate.unit != nextUnit || duplicate.note != nextNote) now else duplicate.updatedAt,
                         ).also { if (it != duplicate) dao.update(it) }
                     }
                     val previous = oldPreferences[productId]
@@ -251,7 +295,7 @@ internal class ShoppingListRepository(
                         .map { it.id }.toSet() else emptySet()
                     changes += PurchaseChange(duplicate, row, created, previous, preference, insertedAliases, peers)
                 }
-                PurchaseGroupResult.Saved(changes)
+                PurchaseGroupResult.Saved(changes, voiceChanges.values.toList())
             }
         } catch (conflict: PurchaseConflict) {
             conflict.result
@@ -284,12 +328,12 @@ internal class ShoppingListRepository(
             val order = minOf(addition.previewIndex, sibling?.previewIndex ?: addition.previewIndex)
             val inherited = sibling?.let { mergePurchases(it, addition) }
             val mergedAmount = addition.copy(quantity = inherited?.quantity ?: addition.quantity,
-                unit = inherited?.unit ?: addition.unit)
+                unit = inherited?.unit ?: addition.unit, note = inherited?.note ?: addition.note)
             val preferred = if (productPercentage(addition.name) != null) addition
                 else sibling ?: existing?.let { PurchaseAddition(it.displayName, it.productId, explicitName = true) }
                 ?: return null
             val incoming = mergedAmount.copy(name = preferred.name, productId = preferred.productId,
-                explicitName = preferred.explicitName)
+                explicitName = preferred.explicitName, voiceLabel = preferred.voiceLabel)
             overrides[order] = PlannedPurchase(key, incoming, existing)
         }
         return merged.mapNotNull { (key, addition) ->
@@ -331,7 +375,7 @@ internal class ShoppingListRepository(
             val unchanged = change in eligible && current == change.afterPreference &&
                 change.aliases.all { aliases[it.nameKey] == it } &&
                 (created == null || catalogDao.findProduct(id) == created &&
-                    dao.itemsForProduct(id).isEmpty() && aliases.values.none { it.productId == id && it !in change.aliases })
+                    dao.itemsForProduct(id).isEmpty() && !corrections.hasForProduct(id) && aliases.values.none { it.productId == id && it !in change.aliases })
             if (!unchanged) {
                 catalogConflicts++
                 continue
@@ -340,7 +384,20 @@ internal class ShoppingListRepository(
             if (previous != change.afterPreference) {
                 if (previous == null) catalogDao.deletePreference(id) else catalogDao.save(previous)
             }
-            if (created != null) catalogDao.deleteProduct(id)
+            if (created != null) {
+                corrections.deleteForProduct(id)
+                catalogDao.deleteProduct(id)
+            }
+        }
+        for ((before, after) in saved.corrections) {
+            if (corrections.get(after.language, after.spellingKey) != after) {
+                catalogConflicts++
+                continue
+            }
+            if (before != null && (catalogDao.findProduct(before.productId) != null ||
+                    database.builtinCatalog.value.products.any { it.id == before.productId })) {
+                corrections.save(before)
+            } else corrections.delete(after.language, after.spellingKey, after.revision)
         }
         PurchaseUndoResult(saved.changes.size - eligible.size, catalogConflicts)
     }
@@ -361,11 +418,16 @@ internal class ShoppingListRepository(
             val current = dao.findById(id) ?: return@withTransaction ItemWriteResult.Missing
             val catalog = catalog()
             val sameName = key == current.nameKey
-            val resolvedId = if (sameName) current.productId else catalog.resolve(name)
+            val existingId = if (sameName) current.productId else catalog.resolve(name)
+            // Если к товару привязано голосовое исправление, сохраняем его владельца при смене имени.
+            val rename = !sameName && existingId == null && current.productId?.let {
+                catalog.isUserProduct(it) && corrections.hasForProduct(it)
+            } == true
+            val resolvedId = if (rename) current.productId else existingId
             val sameProduct = resolvedId != null && resolvedId == current.productId
             // Разрешаем менять детали у сохранённых миграцией строк с одинаковой идентичностью.
-            if (!sameProduct && !sameName) {
-                dao.matchingItems(resolvedId, key).firstOrNull { it.id != id }?.let {
+            if (rename || !sameProduct && !sameName) {
+                dao.matchingItems(existingId, key).firstOrNull { it.id != id }?.let {
                     return@withTransaction ItemWriteResult.Duplicate(it.toItem())
                 }
             }
@@ -397,11 +459,11 @@ internal class ShoppingListRepository(
                 null -> if (sameProduct) current.categoryId else catalog.categoryId(productId)
             }
             for (aliasKey in removedAliases) catalogDao.deleteAlias(productId, aliasKey)
-            if (promotion != null) {
-                catalogDao.renameProduct(productId, name)
-                if (catalog.aliases(productId).none { it.userDefined && itemNameKey(it.name) == promotion.previousKey }) {
-                    catalogDao.insert(UserAlias(promotion.previousKey, productId, promotion.previousName))
-                }
+            if (rename || promotion != null) catalogDao.renameProduct(productId, name)
+            if (promotion != null && catalog.aliases(productId).none {
+                    it.userDefined && itemNameKey(it.name) == promotion.previousKey
+                }) {
+                catalogDao.insert(UserAlias(promotion.previousKey, productId, promotion.previousName))
             }
             for (alias in aliases) catalogDao.insert(UserAlias(itemNameKey(alias), productId, alias))
             val preference = catalog.preference(productId)
@@ -471,6 +533,7 @@ internal class ShoppingListRepository(
             if (catalogDao.findProduct(productId) == null) return@withTransaction false
             dao.deleteForProduct(productId)
             catalogDao.deleteAliases(productId)
+            corrections.deleteForProduct(productId)
             catalogDao.deletePreference(productId)
             catalogDao.deleteProduct(productId)
             true

@@ -1131,6 +1131,38 @@ class ShoppingListScreenTest {
     }
 
     @Test
+    fun voiceCorrectionIsOnlySavedAfterConfirmationAndCanBeUndone() {
+        ui.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
+        val fake = TestSpeechSource()
+        withList(1, voiceSource = fake) { repository, before ->
+            fun dictate() {
+                val attempt = fake.attempts.size
+                clickVisible(description = "Ввести голосом")
+                waitUntil { fake.attempts.size == attempt + 1 }
+                instrumentation.runOnMainSync { fake.attempts[attempt].events.result("Хобус") }
+                bounds(text = "Какой товар вы имели в виду?")
+                clickVisible(text = "Хумус")
+            }
+            dictate()
+            clickVisible(text = "Отмена")
+            assertEquals(before, repository.observeItems().first())
+            assertTrue(repository.observeVoiceCorrections().first().isEmpty())
+
+            dictate()
+            val label = "Запомнить исправление для голосового ввода"
+            waitUntil("Галочка запоминания включена по умолчанию") {
+                visibleNode(null, label)?.isChecked == true
+            }
+            clickVisible(text = "Добавить (1)")
+            repository.awaitItems("подтверждение Хумуса") { it.first().displayName == "Хумус" }
+            assertEquals("хобус", repository.observeVoiceCorrections().first().single().spellingKey)
+            clickVisible(text = "Отменить")
+            repository.awaitItems("отмена Хумуса") { it == before }
+            assertTrue(repository.observeVoiceCorrections().first().isEmpty())
+        }
+    }
+
+    @Test
     fun previewButtonsRemainReachableWithScaledFontAndKeyboard(): Unit = withList(1) { repository, before ->
         val appearance = AppearanceSettings(context)
         val old = appearance.values.first()
