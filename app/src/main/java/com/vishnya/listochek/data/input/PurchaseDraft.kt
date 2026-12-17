@@ -4,6 +4,7 @@ import com.vishnya.listochek.data.catalog.CatalogSnapshot
 import com.vishnya.listochek.data.cleanItemName
 import com.vishnya.listochek.data.itemNameKey
 import com.vishnya.listochek.data.local.VoiceCorrection
+import com.vishnya.listochek.data.local.ProductSetTemplate
 import java.util.Locale
 
 internal enum class AdditionMode { Immediate, Preview, Hybrid }
@@ -39,6 +40,10 @@ internal data class PurchaseDraftRow(
     val rememberVoice: Boolean = false,
     val appliedCorrection: VoiceCorrection? = null,
     val voiceLabel: String? = null,
+    val setMatch: SetMatch? = null,
+    val setOptions: List<SetMatch> = emptyList(),
+    val sourceSet: SetIngredientSource? = null,
+    val templateIngredient: Boolean = false,
 ) {
     val status get() = when {
         needsReview -> PurchaseRowStatus.Ambiguous
@@ -46,19 +51,22 @@ internal data class PurchaseDraftRow(
         else -> PurchaseRowStatus.New
     }
     val alias: String? get() = enteredName.takeIf { offerAlias && productId != null && itemNameKey(it) != itemNameKey(name) }
-    val valid: Boolean get() = !needsReview && (productId != null || name.any(Char::isLetter)) &&
-        (quantity.isBlank() || normalizeQuantity(quantity) != null) && (unit.isBlank() || quantity.isNotBlank())
+    val valid: Boolean get() = !needsReview && setMatch == null && (productId != null || name.any(Char::isLetter)) &&
+        (quantity.isBlank() || normalizeQuantity(quantity) != null) &&
+        (unit.isBlank() || quantity.isNotBlank() || templateIngredient || sourceSet != null)
 
     fun choose(choice: PurchaseChoice) = copy(
         name = choice.name, productId = choice.productId, needsReview = false,
         useOwnName = false, rememberAlias = false, offerAlias = aliasAllowed, explicitName = false,
         rememberVoice = voiceSpelling != null, appliedCorrection = null, voiceLabel = null,
+        setOptions = emptyList(),
     )
 
     fun chooseOwnName() = copy(
         name = if (explicitName) enteredName else ordinaryName(enteredName),
         productId = null, needsReview = false, useOwnName = true, rememberAlias = false, offerAlias = false,
         rememberVoice = false, appliedCorrection = null, voiceLabel = null,
+        setOptions = emptyList(),
     )
 
     fun toAddition() = PurchaseAddition(
@@ -66,9 +74,13 @@ internal data class PurchaseDraftRow(
         alias?.takeIf { rememberAlias }, useOwnName, explicitName = explicitName,
         note = note.trim().ifEmpty { null },
         voiceLabel = voiceLabel,
-        voiceCorrection = if (rememberVoice && voiceLanguage != null && voiceSpelling != null && productId != null)
-            NewVoiceCorrection(voiceLanguage, voiceSpelling, productId) else null,
+        voiceCorrection = if (rememberVoice && voiceLanguage != null && voiceSpelling != null) {
+            (sourceSet?.id ?: productId)?.let {
+                NewVoiceCorrection(voiceLanguage, voiceSpelling, it, isSet = sourceSet != null)
+            }
+        } else null,
         appliedCorrection = appliedCorrection,
+        sourceSet = sourceSet,
     )
 }
 
@@ -89,9 +101,12 @@ internal data class PurchaseAddition(
     val appliedCorrection: VoiceCorrection? = null,
     val reviewedNote: NoteReview? = null,
     val voiceLabel: String? = null,
+    val sourceSet: SetIngredientSource? = null,
 )
 
-internal data class NewVoiceCorrection(val language: String, val spelling: String, val productId: String)
+internal data class NewVoiceCorrection(
+    val language: String, val spelling: String, val productId: String, val isSet: Boolean = false,
+)
 internal data class NoteReview(val existing: String?, val incoming: String?)
 
 internal class PurchaseMatcher(
@@ -102,6 +117,7 @@ internal class PurchaseMatcher(
     private val activeProducts: Set<String> = emptySet(),
     private val trace: ((String) -> Unit)? = null,
     private val checkCancelled: () -> Unit = {},
+    sets: List<ProductSetTemplate> = emptyList(),
 ) {
     private val russian = languageTag.substringBefore('-').equals("ru", ignoreCase = true)
     private val forms = mutableMapOf<String, List<PurchaseChoice>>()
@@ -109,17 +125,21 @@ internal class PurchaseMatcher(
     private val exactMatches = mutableMapOf<String, List<PurchaseChoice>>()
     private val phonetics = mutableMapOf<String, List<PurchaseChoice>>()
     private val correctionBySpelling = corrections.filter { it.language == voiceLanguage }.associateBy { it.spellingKey }
+    private val setIndex = ProductSetIndex(sets)
+    private val maxNameWords = maxOf(catalog.maxInputNameWords, setIndex.maxNameWords)
 
     fun analyze(text: String, ignored: (String, String) -> Unit = { _, _ -> }): List<PurchaseDraftRow> {
         val voice = voiceLanguage != null && russian
-        val candidate: ((String) -> Boolean)? = if (voice) ({ alternatives(it).isNotEmpty() }) else null
-        val analyzer = PurchaseAnalyzer(if (russian) "ru" else "", catalog.maxInputNameWords, ::nameMatch, ignored, candidate)
+        val candidate: ((String) -> Boolean)? = if (voice) ({
+            alternatives(it).isNotEmpty() || setIndex.phonetic(it).isNotEmpty()
+        }) else null
+        val analyzer = PurchaseAnalyzer(if (russian) "ru" else "", maxNameWords, ::nameMatch, ignored, candidate)
         val start = if (trace != null) System.nanoTime() else 0L
-        val parsed = if (candidate != null) VoicePurchaseParser(analyzer, ::nameMatch, candidate, trace, catalog.maxInputNameWords).parse(text)
+        val parsed = if (candidate != null) VoicePurchaseParser(analyzer, ::nameMatch, candidate, trace, maxNameWords).parse(text)
             else analyzer.parse(text)
         if (trace != null) trace("segmentationUs=${(System.nanoTime() - start) / 1_000}")
         val matchStart = if (trace != null) System.nanoTime() else 0L
-        val rows = parsed.map(::match)
+        val rows = parsed.map { matchSet(it, match(it)) }
         if (trace != null) trace("matchingUs=${(System.nanoTime() - matchStart) / 1_000}")
         return rows
     }
@@ -131,20 +151,49 @@ internal class PurchaseMatcher(
             needsReview = match.needsReview, useOwnName = false, rememberAlias = false, offerAlias = false,
             aliasAllowed = match.aliasAllowed, explicitName = true,
             voiceSpelling = null, rememberVoice = false, appliedCorrection = null, voiceLabel = null,
+            setOptions = emptyList(),
         )
     }
 
     private fun nameMatch(name: String): Int {
         checkCancelled()
         return when {
-            exact(name).isNotEmpty() || learned(name) != null -> PurchaseAnalyzer.EXACT_NAME
+            exact(name).isNotEmpty() || learned(name) != null || setIndex.exact(name) != null ||
+                setCorrection(name) != null -> PurchaseAnalyzer.EXACT_NAME
             grammatical(name).isNotEmpty() -> PurchaseAnalyzer.INFLECTED_NAME
             else -> PurchaseAnalyzer.UNKNOWN_NAME
         }
     }
 
     private fun learned(name: String) = correctionBySpelling[itemNameKey(name)]
-        ?.takeIf { catalog.containsProduct(it.productId) && exact(name).isEmpty() }
+        ?.takeIf { !it.isSet && catalog.containsProduct(it.productId) && exact(name).isEmpty() }
+
+    private fun setCorrection(name: String) = correctionBySpelling[itemNameKey(name)]
+        ?.takeIf { it.isSet && setIndex.contains(it.productId) }
+
+    private fun matchSet(item: ParsedPurchase, row: PurchaseDraftRow): PurchaseDraftRow {
+        if (item.needsReview) return row
+        val exactSet = setIndex.exact(item.name)
+        val exactProducts = exact(item.name)
+        val correction = setCorrection(item.name)
+        val productCorrection = learned(item.name)
+        val correctedSet = correction?.let { setIndex.byId(it.productId, it) }
+        val direct = listOfNotNull(exactSet, correctedSet).distinctBy { it.template.set.id }
+        val phonetic = if (voiceLanguage != null && direct.isEmpty() && exactProducts.isEmpty() &&
+            row.productId == null) setIndex.phonetic(item.name) else emptyList()
+        val candidates = direct.ifEmpty { phonetic }
+        if (candidates.isEmpty()) return row
+        val productChoices = exactProducts.ifEmpty {
+            if (productCorrection != null || phonetic.isNotEmpty()) {
+                listOfNotNull(row.productId?.let { PurchaseChoice(it, row.name) }).ifEmpty { row.options }
+            } else emptyList()
+        }
+        if (direct.size == 1 && productChoices.isEmpty()) return row.copy(setMatch = direct.single())
+        return row.copy(
+            productId = null, needsReview = true, options = productChoices, setOptions = candidates,
+            voiceSpelling = item.name.takeIf { phonetic.isNotEmpty() },
+        )
+    }
 
     private fun alternatives(name: String) = phonetics.getOrPut(itemNameKey(name)) {
         if (voiceLanguage == null) emptyList() else catalog.voiceCandidates(name, activeProducts, trace)
@@ -233,11 +282,10 @@ private fun ordinaryName(name: String): String = if (name.firstOrNull()?.isLower
 internal fun AdditionMode.requiresPreview(
     rows: List<PurchaseDraftRow>, continuous: Boolean,
 ): Boolean = continuous || this == AdditionMode.Preview || rows.any { !it.valid } ||
-    this == AdditionMode.Hybrid && rows.size > 1
+    rows.any { it.sourceSet != null } || this == AdditionMode.Hybrid && rows.size > 1
 
 internal fun mergePurchases(first: PurchaseAddition, next: PurchaseAddition) = first.copy(
     quantity = next.quantity ?: first.quantity,
     unit = next.unit ?: first.unit,
     note = mergePurchaseNotes(first.note, next.note),
 )
-

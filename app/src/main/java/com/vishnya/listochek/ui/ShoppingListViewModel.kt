@@ -14,6 +14,14 @@ import com.vishnya.listochek.data.NewSheetResult
 import com.vishnya.listochek.data.ShoppingItem
 import com.vishnya.listochek.data.ShoppingListRepository
 import com.vishnya.listochek.data.PurchaseGroupResult
+import com.vishnya.listochek.data.IngredientDraft
+import com.vishnya.listochek.data.ProductSetDraft
+import com.vishnya.listochek.data.ProductSetSaveResult
+import com.vishnya.listochek.data.input.ProductSetIndex
+import com.vishnya.listochek.data.input.SetMatch
+import com.vishnya.listochek.data.input.ingredientRows
+import com.vishnya.listochek.data.input.exactMatch
+import com.vishnya.listochek.data.local.ProductSetTemplate
 import com.vishnya.listochek.data.catalog.AliasProblem
 import com.vishnya.listochek.data.input.AdditionMode
 import com.vishnya.listochek.data.input.PurchaseChoice
@@ -72,15 +80,21 @@ internal class ShoppingListViewModel(
     val purchasePreview = mutablePreview.asStateFlow()
     val voiceCorrections = repository.observeVoiceCorrections()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val productSets = repository.observeProductSets()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    private val mutableSetEditor = MutableStateFlow<ProductSetEditorState?>(null)
+    val setEditor = mutableSetEditor.asStateFlow()
 
     fun deleteVoiceCorrection(entry: VoiceCorrection) {
         write { repository.deleteVoiceCorrection(entry) }
     }
 
     val catalog = repository.observeCatalog().stateIn(viewModelScope, SharingStarted.Eagerly, null)
-    val suggestions = combine(draft, catalog, items, ::SuggestionQuery)
-        .mapLatest { (text, catalog, items) ->
-            SuggestionBatch(text, catalog?.suggest(text, items.orEmpty(), System.currentTimeMillis()).orEmpty())
+    val suggestions = combine(draft, catalog, items, productSets, ::SuggestionQuery)
+        .mapLatest { (text, catalog, items, sets) ->
+            val matchingSets = ProductSetIndex(sets).suggest(text)
+            SuggestionBatch(text, catalog?.suggest(text, items.orEmpty().filter { it.sourceSetId == null },
+                System.currentTimeMillis()).orEmpty(), matchingSets)
         }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, SuggestionBatch("", emptyList()))
@@ -100,6 +114,105 @@ internal class ShoppingListViewModel(
     val move = mutableMove.asStateFlow()
     private val mutableReveal = MutableStateFlow<ShoppingItemReveal?>(null)
     val reveal = mutableReveal.asStateFlow()
+
+    fun openProductSetEditor(template: ProductSetTemplate? = null) {
+        val draft = template?.let(::ProductSetDraft) ?: ProductSetDraft()
+        mutableSetEditor.value = ProductSetEditorState(draft, draft)
+    }
+
+    fun editProductSet(update: (ProductSetDraft) -> ProductSetDraft) {
+        val state = mutableSetEditor.value ?: return
+        if (!state.saving) mutableSetEditor.value = state.copy(draft = update(state.draft), result = null)
+    }
+
+    fun closeProductSetEditor() {
+        mutableSetEditor.value = null
+        waitingSpeech = null
+    }
+
+    fun saveProductSet() {
+        val state = mutableSetEditor.value ?: return
+        if (state.saving) return
+        mutableSetEditor.value = state.copy(saving = true, result = null)
+        write(showFailure = false, onFailure = {
+            mutableSetEditor.value = state.copy(result = ProductSetSaveResult.Invalid)
+        }) {
+            when (val result = repository.saveProductSet(state.draft)) {
+                ProductSetSaveResult.Saved -> closeProductSetEditor()
+                else -> mutableSetEditor.value = state.copy(result = result)
+            }
+        }
+    }
+
+    fun deleteProductSet(template: ProductSetTemplate) {
+        write { repository.deleteProductSet(template.set.id) }
+    }
+
+    fun showProductSet(template: ProductSetTemplate, fromInput: Boolean = false) {
+        if (mutablePreview.value != null) return
+        val source = SubmittedText(draft.value, draftRevision).takeIf { fromInput }
+        write {
+            submitting.withLock {
+                if (mutablePreview.value == null) {
+                    val current = repository.observeProductSets().first().find { it.set.id == template.set.id }
+                        ?: return@withLock
+                    val preview = buildPreview(current.set.name, source, SetMatch(current).ingredientRows(
+                        repository.observeItems().first(),
+                    ))
+                    mutablePreview.value = preview
+                }
+            }
+        }
+    }
+
+    fun addSetIngredient(text: String, suggestion: ProductSuggestion? = null) {
+        val state = mutableSetEditor.value ?: return
+        if (state.saving || mutablePreview.value != null || cleanItemName(text).isEmpty()) return
+        write {
+            submitting.withLock {
+                if (state.original !== mutableSetEditor.value?.original || mutablePreview.value != null) return@withLock
+                if (suggestion == null) analyze(text, AdditionMode.Preview, true, null, setEditor = true)
+                else mutablePreview.value = PurchasePreview(text, listOf(PurchaseDraftRow(
+                    text, suggestion.label, productId = suggestion.productId, templateIngredient = true,
+                )), null, forSetEditor = true)
+            }
+        }
+    }
+
+    fun resolveIngredientDuplicate(replace: Boolean, discard: Boolean = false) {
+        val state = mutableSetEditor.value ?: return
+        val duplicate = state.duplicate ?: return
+        val ingredients = state.draft.ingredients
+        val result = when {
+            replace -> ingredients.map {
+                if (it.id == duplicate.existing.id) it.copy(row = duplicate.incoming.row) else it
+            }
+            duplicate.canKeepBoth && !discard -> ingredients + duplicate.incoming
+            else -> ingredients
+        }
+        mutableSetEditor.value = state.copy(draft = state.draft.copy(ingredients = result), duplicate = null)
+        appendSetIngredients(duplicate.remaining)
+    }
+
+    private fun appendSetIngredients(rows: List<IngredientDraft>) {
+        val state = mutableSetEditor.value ?: return
+        val ingredients = state.draft.ingredients.toMutableList()
+        for ((index, incoming) in rows.withIndex()) {
+            val addition = incoming.row.toAddition()
+            val matches = ingredients.filter { addition.exactMatch(it.row.productId, it.row.name) }
+            val duplicate = matches.find { it.row.note.trim() == incoming.row.note.trim() } ?: matches.firstOrNull()
+            if (duplicate != null) {
+                mutableSetEditor.value = state.copy(
+                    draft = state.draft.copy(ingredients = ingredients),
+                    duplicate = IngredientDuplicate(duplicate, incoming, rows.drop(index + 1),
+                        matches.none { it.row.note.trim() == incoming.row.note.trim() }),
+                )
+                return
+            }
+            ingredients += incoming
+        }
+        mutableSetEditor.value = state.copy(draft = state.draft.copy(ingredients = ingredients), result = null)
+    }
 
     fun changeDraft(text: String) {
         draftRevision++
@@ -136,9 +249,11 @@ internal class ShoppingListViewModel(
     fun acceptSpeech(draft: SpeechDraft) {
         write {
             submitting.withLock {
+                val setEditor = mutableSetEditor.value
                 if (mutablePreview.value == null) {
-                    analyze(draft.text, draft.options.addition, draft.review, null, draft)
-                } else {
+                    if (setEditor?.saving != true) analyze(draft.text, draft.options.addition, draft.review, null,
+                        draft, setEditor = setEditor != null)
+                } else if (setEditor == null) {
                     waitingSpeech = draft
                 }
             }
@@ -147,9 +262,11 @@ internal class ShoppingListViewModel(
 
     private suspend fun analyze(
         text: String, mode: AdditionMode, voiceReview: Boolean, source: SubmittedText?, speech: SpeechDraft? = null,
+        setEditor: Boolean = false,
     ) {
         val currentCatalog = catalog.first { it != null } ?: return
-        val currentItems = items.first { it != null }.orEmpty()
+        val currentItems = repository.observeItems().first()
+        val templates = if (setEditor) emptyList() else repository.observeProductSets().first()
         val corrections = if (speech != null) repository.observeVoiceCorrections().first() else emptyList()
         val analyzed = withContext(Dispatchers.Default) {
             val logging = diagnostics?.enabled == true
@@ -159,8 +276,8 @@ internal class ShoppingListViewModel(
                 else null
             val context = currentCoroutineContext()
             val matcher = PurchaseMatcher(currentCatalog, "ru-RU", speech?.options?.language, corrections,
-                currentItems.filterNot { it.isPurchased }.mapNotNull { it.productId }.toSet(), trace,
-                checkCancelled = context::ensureActive)
+                currentItems.filter { !it.isPurchased && it.sourceSetId == null }.mapNotNull { it.productId }.toSet(), trace,
+                checkCancelled = context::ensureActive, sets = templates)
             val result = if (speech == null) VoiceRecognition(
                 matcher.analyze(text) { fragment, reason -> trace?.invoke("ignored=$fragment reason=$reason") }, text,
             ) else matcher.recognize(speech, trace)
@@ -173,15 +290,17 @@ internal class ShoppingListViewModel(
             }
             result
         }
-        val rows = analyzed.rows
+        val rows = if (setEditor) analyzed.rows.map { it.copy(templateIngredient = true) }
+            else expandSets(analyzed.rows, currentItems)
         if (rows.isEmpty()) {
             mutableNotice.value = ShoppingListNotice(R.string.input_empty)
             source?.let(::restoreDraft)
             return
         }
-        val preview = PurchasePreview(text, rows, source, recognition = analyzed.takeIf { it.originalRows != null })
+        val preview = PurchasePreview(text, rows, source, recognition = analyzed.takeIf { it.originalRows != null },
+            forSetEditor = setEditor)
             .withPotentialDuplicates(currentItems)
-        if (preview.potential.isNotEmpty() || preview.recognition != null || mode.requiresPreview(rows, voiceReview)) {
+        if (setEditor || preview.potential.isNotEmpty() || preview.recognition != null || mode.requiresPreview(rows, voiceReview)) {
             if (diagnostics?.enabled == true) diagnostics.record("parser preview mode=$mode dictation=$voiceReview " +
                 "unresolved=${rows.count { !it.valid }} alternative=${preview.recognition != null} duplicates=${preview.potential.size}")
             if (mutablePreview.value == null) mutablePreview.value = preview
@@ -190,6 +309,17 @@ internal class ShoppingListViewModel(
             savePurchases(preview)
         }
     }
+
+    private fun expandSets(rows: List<PurchaseDraftRow>, currentItems: List<ShoppingItem>): List<PurchaseDraftRow> {
+        val seen = mutableSetOf<String>()
+        return rows.flatMap { row ->
+            val match = row.setMatch ?: return@flatMap listOf(row)
+            if (seen.add(match.template.set.id)) match.ingredientRows(currentItems) else emptyList()
+        }
+    }
+
+    private fun buildPreview(text: String, source: SubmittedText?, rows: List<PurchaseDraftRow>) =
+        PurchasePreview(text, rows, source).withPotentialDuplicates(items.value.orEmpty())
 
     fun cancelPurchases() {
         val preview = mutablePreview.value ?: return
@@ -220,6 +350,20 @@ internal class ShoppingListViewModel(
         editPurchase(index) { row -> row.copy(rememberVoice = remember) }
     }
 
+    fun rememberSetCorrection(setId: String, remember: Boolean) {
+        val preview = mutablePreview.value ?: return
+        if (!preview.saving) mutablePreview.value = preview.copy(rows = preview.rows.map {
+            if (it.sourceSet?.id == setId) it.copy(rememberVoice = remember) else it
+        })
+    }
+
+    fun includeAllSetIngredients(included: Boolean) {
+        val preview = mutablePreview.value ?: return
+        if (!preview.saving) mutablePreview.value = preview.copy(rows = preview.rows.map {
+            if (it.sourceSet != null) it.copy(included = included) else it
+        }).withPotentialDuplicates(items.value.orEmpty())
+    }
+
     fun acceptPurchaseReview(index: Int) {
         editPurchase(index) { row -> row.copy(needsReview = false) }
     }
@@ -229,7 +373,10 @@ internal class ShoppingListViewModel(
         val recognition = preview.recognition ?: return
         if (preview.saving || useOriginal == preview.usingOriginal) return
         mutablePreview.value = preview.copy(
-            rows = if (useOriginal) requireNotNull(recognition.originalRows) else recognition.rows,
+            rows = (if (useOriginal) requireNotNull(recognition.originalRows) else recognition.rows).let {
+                if (preview.forSetEditor) it.map { row -> row.copy(templateIngredient = true) }
+                else expandSets(it, items.value.orEmpty())
+            },
             usingOriginal = useOriginal, decisions = emptyMap(), noteConflicts = emptyMap(),
             reviewedNotes = emptyMap(), error = null, conflictName = null,
         ).withPotentialDuplicates(items.value.orEmpty())
@@ -245,6 +392,21 @@ internal class ShoppingListViewModel(
 
     fun selectPurchase(index: Int, choice: PurchaseChoice) {
         editPurchase(index) { row -> row.choose(choice) }
+    }
+
+    fun selectSetPurchase(index: Int, choice: SetMatch) {
+        val preview = mutablePreview.value ?: return
+        val row = preview.rows.getOrNull(index) ?: return
+        if (preview.saving || choice !in row.setOptions) return
+        val before = preview.rows.take(index)
+        val after = preview.rows.drop(index + 1)
+        val existing = (before + after).any { it.sourceSet?.id == choice.template.set.id }
+        val replacements = if (existing) emptyList() else choice.ingredientRows(
+            items.value.orEmpty(), row.voiceSpelling, row.voiceLanguage,
+        )
+        mutablePreview.value = preview.copy(rows = before + replacements + after, decisions = emptyMap(),
+            noteConflicts = emptyMap(), reviewedNotes = emptyMap(), error = null, conflictName = null)
+            .withPotentialDuplicates(items.value.orEmpty())
     }
 
     fun selectOwnPurchase(index: Int) {
@@ -278,6 +440,11 @@ internal class ShoppingListViewModel(
     fun confirmPurchases() {
         val preview = mutablePreview.value ?: return
         if (!preview.canConfirm) return
+        if (preview.forSetEditor) {
+            mutablePreview.value = null
+            appendSetIngredients(preview.rows.filter { it.included }.map { IngredientDraft(it) })
+            return
+        }
         mutablePreview.value = preview.copy(saving = true, error = null, conflictName = null)
         write(showFailure = false, onFailure = {
             mutablePreview.value = preview.copy(error = R.string.save_error)
@@ -320,6 +487,11 @@ internal class ShoppingListViewModel(
                     null -> R.string.input_catalog_changed
                 }
                 mutablePreview.value = preview.copy(saving = false, error = message, conflictName = result.name)
+            }
+            is PurchaseGroupResult.CorrectionConflict -> {
+                preview.source?.let(::restoreDraft)
+                mutablePreview.value = preview.copy(saving = false, error = R.string.set_correction_conflict,
+                    conflictName = result.spelling)
             }
             is PurchaseGroupResult.Saved -> {
                 val previous = mutablePreview.value
@@ -592,9 +764,26 @@ private data class SuggestionQuery(
     val text: String,
     val catalog: CatalogSnapshot?,
     val items: List<ShoppingItem>?,
+    val sets: List<ProductSetTemplate>,
 )
 
-internal data class SuggestionBatch(val text: String, val products: List<ProductSuggestion>)
+internal data class SuggestionBatch(
+    val text: String, val products: List<ProductSuggestion>, val sets: List<ProductSetTemplate> = emptyList(),
+)
+internal data class ProductSetEditorState(
+    val draft: ProductSetDraft,
+    val original: ProductSetDraft,
+    val saving: Boolean = false,
+    val result: ProductSetSaveResult? = null,
+    val duplicate: IngredientDuplicate? = null,
+)
+
+internal data class IngredientDuplicate(
+    val existing: IngredientDraft,
+    val incoming: IngredientDraft,
+    val remaining: List<IngredientDraft>,
+    val canKeepBoth: Boolean,
+)
 
 internal data class SubmittedText(val text: String, val revision: Int)
 
@@ -612,6 +801,7 @@ internal data class PurchasePreview(
     val reviewedNotes: Map<Int, NoteReview> = emptyMap(),
     val recognition: VoiceRecognition? = null,
     val usingOriginal: Boolean = false,
+    val forSetEditor: Boolean = false,
 ) {
     val count get() = rows.count(PurchaseDraftRow::included)
     val canConfirm get() = !saving && count > 0 && noteConflicts.isEmpty() && rows.all { !it.included || it.valid } &&
@@ -636,6 +826,7 @@ internal data class PurchasePreview(
     }
 
     fun withPotentialDuplicates(items: List<ShoppingItem>): PurchasePreview {
+        if (forSetEditor) return this
         val choices = possiblePurchaseDuplicates(additions(), items)
         return copy(potential = choices, decisions = decisions.filter { (index, decision) ->
             index in choices && (decision !is DuplicateDecision.Merge || decision.target in choices[index].orEmpty())

@@ -26,6 +26,7 @@ internal data class SuggestionChip(
     val state: SuggestionState = SuggestionState.NEW,
     val remove: Boolean = false,
     val onClick: (() -> Unit)? = null,
+    val productSet: Boolean = false,
 )
 
 @Composable
@@ -77,14 +78,16 @@ private fun CompactChip(chip: SuggestionChip) {
     )
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
+        color = if (chip.productSet) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer,
     ) {
         Row(
             modifier = action.heightIn(min = 40.dp).padding(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            when (chip.state) {
+            if (chip.productSet) {
+                ShoppingListIcon(ListIcon.ProductSet, stringResource(R.string.set_suggestion))
+            } else when (chip.state) {
                 SuggestionState.ACTIVE -> ShoppingListIcon(
                     ListIcon.Check,
                     stringResource(R.string.suggestion_active),

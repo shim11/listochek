@@ -13,22 +13,57 @@ import com.vishnya.listochek.data.itemNameKey
     entities = [
         ShoppingItemEntity::class, UserProduct::class, UserCategory::class,
         UserAlias::class, ProductPreference::class, VoiceCorrection::class,
+        ProductSet::class, ProductSetItem::class, ProductSetAlias::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 internal abstract class ShoppingListDatabase : RoomDatabase() {
     abstract fun shoppingItemDao(): ShoppingItemDao
     abstract fun userCatalogDao(): UserCatalogDao
     abstract fun voiceCorrectionDao(): VoiceCorrectionDao
+    abstract fun productSetDao(): ProductSetDao
     internal lateinit var builtinCatalog: Lazy<BuiltinCatalog>
 
     companion object {
         fun open(context: Context, name: String = "listochek.db"): ShoppingListDatabase {
             return Room.databaseBuilder(context.applicationContext, ShoppingListDatabase::class.java, name)
-                .addMigrations(migration1To2, migration2To3, migration3To4)
+                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5)
                 .build()
                 .apply { builtinCatalog = lazy { BuiltinCatalog.load(context.applicationContext.assets) } }
+        }
+
+        internal val migration4To5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE shopping_items ADD COLUMN sourceSetId TEXT")
+                db.execSQL("ALTER TABLE shopping_items ADD COLUMN sourceSetName TEXT")
+                db.execSQL("ALTER TABLE shopping_items ADD COLUMN sourceIngredientId TEXT")
+                db.execSQL("ALTER TABLE voice_corrections ADD COLUMN isSet INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("""
+                    CREATE TABLE product_sets (
+                        id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, nameKey TEXT NOT NULL,
+                        createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE UNIQUE INDEX index_product_sets_nameKey ON product_sets (nameKey)")
+                db.execSQL("""
+                    CREATE TABLE product_set_items (
+                        id TEXT NOT NULL PRIMARY KEY, setId TEXT NOT NULL, productId TEXT NOT NULL,
+                        name TEXT NOT NULL, quantity TEXT, unit TEXT, note TEXT, position INTEGER NOT NULL,
+                        FOREIGN KEY (setId) REFERENCES product_sets (id) ON DELETE CASCADE
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX index_product_set_items_setId ON product_set_items (setId)")
+                db.execSQL("CREATE INDEX index_product_set_items_productId ON product_set_items (productId)")
+                db.execSQL("""
+                    CREATE TABLE product_set_aliases (
+                        id TEXT NOT NULL PRIMARY KEY, setId TEXT NOT NULL, name TEXT NOT NULL, nameKey TEXT NOT NULL,
+                        FOREIGN KEY (setId) REFERENCES product_sets (id) ON DELETE CASCADE
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX index_product_set_aliases_setId ON product_set_aliases (setId)")
+                db.execSQL("CREATE UNIQUE INDEX index_product_set_aliases_nameKey ON product_set_aliases (nameKey)")
+            }
         }
 
         private val migration3To4 = object : Migration(3, 4) {

@@ -21,11 +21,16 @@ import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.vishnya.listochek.data.ItemWriteResult
+import com.vishnya.listochek.data.IngredientDraft
+import com.vishnya.listochek.data.ProductSetDraft
+import com.vishnya.listochek.data.ProductSetSaveResult
 import com.vishnya.listochek.data.ShoppingItem
 import com.vishnya.listochek.data.ShoppingListRepository
+import com.vishnya.listochek.data.amount
 import com.vishnya.listochek.data.catalog.CatalogEdits
 import com.vishnya.listochek.data.itemNameKey
 import com.vishnya.listochek.data.input.AdditionMode
+import com.vishnya.listochek.data.input.PurchaseDraftRow
 import com.vishnya.listochek.data.input.SpeechAttempt
 import com.vishnya.listochek.data.input.SpeechEvents
 import com.vishnya.listochek.data.input.SpeechMethod
@@ -1197,6 +1202,108 @@ class ShoppingListScreenTest {
         clickVisible(description = "Добавить")
     }
 
+    @Test
+    fun productSetEditorRoutesDictationToDraftAndCanSaveAndAddSet() {
+        ui.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
+        val fake = TestSpeechSource()
+        withList(0, voiceSource = fake) { repository, _ ->
+            clickVisible(description = "Действия со списком")
+            clickVisible(text = "Наборы продуктов")
+            bounds(text = "Создавайте наборы продуктов для любимых блюд и регулярных покупок")
+            clickVisible(text = "Создать набор")
+            setEditable("Жужка", "Название набора")
+            clickVisible(description = "Ввести голосом")
+            waitUntil { fake.attempts.size == 1 }
+            instrumentation.runOnMainSync { fake.attempts.single().events.result("Килограмм помидоров и три зубчика чеснока") }
+            clickVisible(text = "Добавить (2)")
+            assertTrue(repository.observeItems().first().isEmpty())
+            assertTrue(repository.observeProductSets().first().isEmpty())
+            if (hasKeyboard()) {
+                AutoCloseInputStream(ui.executeShellCommand("input keyevent KEYCODE_BACK")).use { it.readBytes() }
+                waitUntil { !hasKeyboard() }
+            }
+            val first = bounds(description = "Изменить порядок: Помидоры")
+            val second = bounds(description = "Изменить порядок: Чеснок")
+            gesture(second, first.centerY(), steps = 20, pressMs = 650)
+            clickVisible(text = "Сохранить")
+            val set = withTimeoutOrNull(6_000) { repository.observeProductSets().first { it.isNotEmpty() }.single() }
+                ?: error("Набор не сохранился")
+            assertEquals(listOf("3", "1"), set.ingredients.map { it.quantity })
+            clickVisible(text = "Жужка")
+            clickVisible(text = "Добавить (2)")
+            val rows = repository.awaitItems("ингредиенты Жужки") { it.size == 2 }
+            assertTrue(rows.all { it.sourceSetName == "Жужка" && it.sourceSetId == set.set.id })
+            clickVisible(text = "Отменить")
+            repository.awaitItems("отменённое добавление набора") { it.isEmpty() }
+            assertEquals(set.set.id, repository.observeProductSets().first().single().set.id)
+        }
+    }
+
+    @Test
+    fun productSetVoiceCorrectionIsSavedOnlyOnSelectedIngredients() {
+        ui.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
+        val fake = TestSpeechSource()
+        withList(0, voiceSource = fake) { repository, _ ->
+            val id = repository.observeCatalog().first().resolve("Помидоры")
+            assertEquals(ProductSetSaveResult.Saved, repository.saveProductSet(ProductSetDraft(
+                name = "Жужка", ingredients = listOf(IngredientDraft(PurchaseDraftRow(
+                    "Помидоры", "Помидоры", productId = id, note = "Очень спелые",
+                ))),
+            )))
+            fun select() {
+                val attempt = fake.attempts.size
+                clickVisible(description = "Ввести голосом")
+                waitUntil { fake.attempts.size == attempt + 1 }
+                instrumentation.runOnMainSync { fake.attempts[attempt].events.result("Жучка") }
+                clickVisible(text = "Жужка · набор (1)")
+                bounds(text = "Очень спелые · Нет в списке")
+            }
+            select()
+            clickVisible(text = "Снять все галочки")
+            assertFalse(visibleNode("Добавить (0)", null)?.parent?.isEnabled == true)
+            clickVisible(text = "Отмена")
+            assertTrue(repository.observeVoiceCorrections().first().isEmpty())
+            select()
+            clickVisible(text = "Добавить (1)")
+            repository.awaitItems("сохранённая Жужка") { it.singleOrNull()?.sourceSetName == "Жужка" }
+            val correction = repository.observeVoiceCorrections().first().single()
+            assertTrue(correction.isSet)
+            assertEquals("жучка", correction.spellingKey)
+        }
+    }
+
+    @Test
+    fun productSetPreviewButtonsRemainReachableWithScaledFont(): Unit = withList(0) { repository, _ ->
+        val appearance = AppearanceSettings(context)
+        val old = appearance.values.first()
+        try {
+            val palette = InstrumentationRegistry.getArguments().getString("testPalette")
+            appearance.select(if (palette == "light") Palette.Paper else Palette.Dark)
+            appearance.select(ListSize.Largest)
+            val name = "Жужка для большой семейной встречи"
+            val id = repository.observeCatalog().first().resolve("Помидоры")
+            assertEquals(ProductSetSaveResult.Saved, repository.saveProductSet(ProductSetDraft(
+                name = name, ingredients = listOf(IngredientDraft(PurchaseDraftRow(
+                    "Помидоры", "Помидоры", "1", "кг", id, note = "Очень спелые и мягкие, желательно одинакового размера",
+                ))),
+            )))
+            submitPhrase(name)
+            bounds(text = "Добавить (1)")
+            clickVisible(description = "Редактировать: Помидоры")
+            focusField("Количество")
+            setEditable("2", "Количество")
+            assertTrue(hasKeyboard())
+            bounds(text = "Отмена")
+            clickVisible(text = "Добавить (1)")
+            val row = repository.awaitItems("набор с крупным шрифтом") { it.singleOrNull()?.sourceSetName == name }.single()
+            assertEquals("2 кг", row.amount())
+            assertTrue(row.note.orEmpty().contains("мягкие"))
+        } finally {
+            appearance.select(old.palette)
+            appearance.select(old.size)
+        }
+    }
+
     private class TestSpeechSource : SpeechSource {
         val attempts = CopyOnWriteArrayList<Attempt>()
         override fun create(options: VoiceOptions) = Attempt()
@@ -1448,7 +1555,11 @@ class ShoppingListScreenTest {
                 launched.setContent { launched.ListochekContent(model) }
             }
             ui.waitForIdle(250, 4_000)
-            bounds(text = if (purchasedCount == count) "Все товары куплены." else items.first().displayName)
+            bounds(text = when {
+                count == 0 -> "Список покупок пока пуст."
+                purchasedCount == count -> "Все товары куплены."
+                else -> items.first().displayName
+            })
             test(repository, items)
         } finally {
             instrumentation.runOnMainSync {
@@ -1526,7 +1637,7 @@ class ShoppingListScreenTest {
     private fun drag(area: Rect, targetY: Int, edgeHoldMs: Long = 100) =
         gesture(area, targetY, steps = 20, holdMs = edgeHoldMs)
 
-    private fun gesture(area: Rect, targetY: Int, steps: Int = 0, holdMs: Long = 0) {
+    private fun gesture(area: Rect, targetY: Int, steps: Int = 0, holdMs: Long = 0, pressMs: Long = 0) {
         val start = SystemClock.uptimeMillis()
         val x = area.centerX().toFloat()
         val y = area.centerY().toFloat()
@@ -1540,6 +1651,7 @@ class ShoppingListScreenTest {
             }
         }
         send(MotionEvent.ACTION_DOWN, y)
+        if (pressMs > 0) SystemClock.sleep(pressMs)
         for (step in 1..steps) {
             SystemClock.sleep(16)
             send(MotionEvent.ACTION_MOVE, y + (targetY - y) * step / steps)

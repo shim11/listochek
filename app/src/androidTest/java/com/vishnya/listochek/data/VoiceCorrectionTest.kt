@@ -108,15 +108,18 @@ class VoiceCorrectionTest {
             PurchaseAddition("Хумус", hummus, voiceCorrection = NewVoiceCorrection("ru-RU", "Хобус", hummus)),
             PurchaseAddition("Тхина", tahini, voiceCorrection = NewVoiceCorrection("ru-RU", "Молоко", tahini)),
         ))
-        assertTrue(illegal is PurchaseGroupResult.Conflict)
+        assertTrue(illegal is PurchaseGroupResult.CorrectionConflict)
         assertTrue(repository.observeItems().first().isEmpty())
         assertTrue(repository.observeVoiceCorrections().first().isEmpty())
 
         val first = save(repository, "Хобус", "Хумус", hummus)
         assertTrue(first.showUndo)
-        val second = save(repository, "Хобус", "Тхина", tahini)
+        val reassignment = repository.addPurchases(listOf(PurchaseAddition("Тхина", tahini,
+            voiceCorrection = NewVoiceCorrection("ru-RU", "Хобус", tahini))))
+        assertTrue(reassignment is PurchaseGroupResult.CorrectionConflict)
+        val second = save(repository, "Хобус", "Хумус", hummus)
         assertEquals(1, repository.undoPurchases(first).catalogConflicts)
-        assertEquals(tahini, repository.observeVoiceCorrections().first().single().productId)
+        assertEquals(hummus, repository.observeVoiceCorrections().first().single().productId)
         repository.undoPurchases(second)
         assertEquals(hummus, repository.observeVoiceCorrections().first().single().productId)
         val third = save(repository, "Хубус", "Хумус", hummus)

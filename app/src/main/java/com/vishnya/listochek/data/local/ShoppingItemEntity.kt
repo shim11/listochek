@@ -19,4 +19,7 @@ internal data class ShoppingItemEntity(
     val updatedAt: Long?,
     val productId: String? = null,
     @ColumnInfo(defaultValue = "'other'") val categoryId: String = "other",
+    val sourceSetId: String? = null,
+    val sourceSetName: String? = null,
+    val sourceIngredientId: String? = null,
 )

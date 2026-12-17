@@ -182,6 +182,7 @@ internal fun VoiceSettingsScreen(
     var failed by remember { mutableStateOf(false) }
     val corrections by model.voiceCorrections.collectAsStateWithLifecycle()
     val catalog by model.catalog.collectAsStateWithLifecycle()
+    val sets by model.productSets.collectAsStateWithLifecycle()
     fun save(action: suspend () -> Unit) {
         scope.launch {
             failed = try {
@@ -222,9 +223,12 @@ internal fun VoiceSettingsScreen(
                 SettingTitle(R.string.voice_corrections)
                 if (corrections.isEmpty()) Text(stringResource(R.string.voice_no_corrections))
                 for (entry in corrections) {
-                    val label = catalog?.inputLabel(entry.productId) ?: continue
+                    val label = if (entry.isSet) sets.firstOrNull { it.set.id == entry.productId }?.set?.name
+                        else catalog?.inputLabel(entry.productId)
+                    if (label == null) continue
+                    val target = stringResource(if (entry.isSet) R.string.set_suggestion else R.string.set_target_product)
                     FlowRow(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.Center) {
-                        Text(stringResource(R.string.voice_correction_entry, entry.spelling, label, entry.language),
+                        Text(stringResource(R.string.set_correction_target, entry.spelling, label, target, entry.language),
                             modifier = Modifier.padding(vertical = 10.dp))
                         TextButton(onClick = { model.deleteVoiceCorrection(entry) }) {
                             Text(stringResource(R.string.voice_remove_correction))

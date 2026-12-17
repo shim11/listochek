@@ -96,6 +96,9 @@ internal fun ShoppingItemEditor(
     onRestore: () -> Unit,
     onShowDuplicate: (ShoppingItem) -> Unit,
     onChange: () -> Unit,
+    ingredient: Boolean = false,
+    initialCategory: CategoryChoice? = null,
+    onOpenDependentSets: (() -> Unit)? = null,
 ) = key(state.item.id) {
     val item = state.item
     var name by rememberSaveable { mutableStateOf(item.displayName) }
@@ -106,8 +109,8 @@ internal fun ShoppingItemEditor(
     var showCategories by rememberSaveable { mutableStateOf(false) }
     var categoryQuery by rememberSaveable { mutableStateOf("") }
     var categoryError by rememberSaveable { mutableStateOf(false) }
-    var selectedCategoryId by rememberSaveable { mutableStateOf<String?>(null) }
-    var newCategory by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedCategoryId by rememberSaveable { mutableStateOf((initialCategory as? CategoryChoice.Existing)?.id) }
+    var newCategory by rememberSaveable { mutableStateOf((initialCategory as? CategoryChoice.New)?.name) }
     var showAliases by rememberSaveable { mutableStateOf(false) }
     var aliasQuery by rememberSaveable { mutableStateOf("") }
     var catalogDraftName by rememberSaveable { mutableStateOf(item.displayName) }
@@ -467,7 +470,7 @@ internal fun ShoppingItemEditor(
                                         }, Modifier.fillMaxWidth())
                                     }
                                 }
-                                TextButton(
+                                if (!ingredient) TextButton(
                                     onClick = {
                                         showAliases = !showAliases
                                         if (showAliases) reveal = EditorReveal(EditorSection.Aliases)
@@ -566,7 +569,7 @@ internal fun ShoppingItemEditor(
                             if (state.saveFailed) {
                                 Text(stringResource(R.string.save_error), color = MaterialTheme.colorScheme.error)
                             }
-                            EditorRevealSection(
+                            if (!ingredient) EditorRevealSection(
                                 request?.takeIf { showMetadata && it.section == EditorSection.Metadata },
                                 viewportHeight,
                             ) { preferred, _ ->
@@ -584,7 +587,7 @@ internal fun ShoppingItemEditor(
                                     Text(stringResource(R.string.return_to_list))
                                 }
                             }
-                            if (catalog?.isUserProduct(item.productId) == true) {
+                            if (!ingredient && catalog?.isUserProduct(item.productId) == true) {
                                 HorizontalDivider(Modifier.padding(top = 8.dp))
                                 if (state.catalogDeleteFailed) {
                                     Text(stringResource(R.string.delete_catalog_error), color = MaterialTheme.colorScheme.error)
@@ -650,19 +653,26 @@ internal fun ShoppingItemEditor(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    if (deletion.hasActive) Text(stringResource(R.string.delete_catalog_active))
-                    if (deletion.hasPurchased) Text(stringResource(R.string.delete_catalog_purchased))
-                    Text(stringResource(R.string.delete_catalog_knowledge))
+                    if (deletion.affectedSets.isEmpty()) {
+                        if (deletion.hasActive) Text(stringResource(R.string.delete_catalog_active))
+                        if (deletion.hasPurchased) Text(stringResource(R.string.delete_catalog_purchased))
+                        Text(stringResource(R.string.delete_catalog_knowledge))
+                    } else Text(stringResource(R.string.set_catalog_dependency, deletion.affectedSets.joinToString(", ")))
                 }
             },
             dismissButton = {
-                TextButton(onClick = onCancelCatalogDeletion) { Text(stringResource(R.string.cancel)) }
+                TextButton(onClick = onCancelCatalogDeletion) {
+                    Text(stringResource(if (deletion.affectedSets.isEmpty()) R.string.cancel else R.string.done_appearance))
+                }
             },
             confirmButton = {
-                TextButton(
+                if (deletion.affectedSets.isEmpty()) TextButton(
                     onClick = onConfirmCatalogDeletion,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) { Text(stringResource(R.string.delete_confirm)) }
+                else if (onOpenDependentSets != null) TextButton(onClick = onOpenDependentSets) {
+                    Text(stringResource(R.string.product_sets))
+                }
             },
         )
     }

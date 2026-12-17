@@ -66,6 +66,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -101,6 +102,9 @@ internal fun ShoppingListScreen(
 ) {
     var showAppearance by rememberSaveable { mutableStateOf(false) }
     var showVoiceSettings by rememberSaveable { mutableStateOf(false) }
+    var showProductSets by rememberSaveable { mutableStateOf(false) }
+    val productSets by viewModel.productSets.collectAsStateWithLifecycle()
+    val setEditor by viewModel.setEditor.collectAsStateWithLifecycle()
     val preview by viewModel.purchasePreview.collectAsStateWithLifecycle()
     val recording = speech.active
     val addMode = voiceOptions?.addition ?: AdditionMode.Hybrid
@@ -119,6 +123,7 @@ internal fun ShoppingListScreen(
     var showMenu by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val context = LocalContext.current
+    val resources = LocalResources.current
     val view = LocalView.current
     val keyboard = LocalSoftwareKeyboardController.current
     val inputFocus = remember { FocusRequester() }
@@ -156,7 +161,9 @@ internal fun ShoppingListScreen(
     }
 
     Scaffold(
-        modifier = Modifier.imePadding().then(if (showAppearance || showVoiceSettings) Modifier.clearAndSetSemantics {} else Modifier),
+        modifier = Modifier.imePadding().then(
+            if (showAppearance || showVoiceSettings || showProductSets) Modifier.clearAndSetSemantics {} else Modifier,
+        ),
         snackbarHost = { SnackbarHost(snackbar) },
     ) { contentPadding ->
         Column(
@@ -190,6 +197,15 @@ internal fun ShoppingListScreen(
                     }
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                         DropdownMenuItem(
+                            text = { Text(stringResource(R.string.product_sets)) },
+                            onClick = {
+                                showMenu = false
+                                keyboard?.hide()
+                                onInterruptVoice()
+                                showProductSets = true
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text(stringResource(R.string.appearance)) },
                             onClick = {
                                 showMenu = false
@@ -215,7 +231,9 @@ internal fun ShoppingListScreen(
                                 showMenu = false
                                 val send = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, shoppingListText(active))
+                                    putExtra(Intent.EXTRA_TEXT, shoppingListText(active) { name ->
+                                        resources.getString(R.string.set_export_suffix, name)
+                                    })
                                 }
                                 context.startActivity(Intent.createChooser(send, null))
                             },
@@ -257,10 +275,18 @@ internal fun ShoppingListScreen(
                 }
             }
             VoiceStatus(speech, onAppSettings)
-            if (!recording && cleanItemName(draft).isNotEmpty() && suggestions.products.isNotEmpty()) {
+            if (!recording && cleanItemName(draft).isNotEmpty() &&
+                (suggestions.products.isNotEmpty() || suggestions.sets.isNotEmpty())) {
                 val latest = suggestions.text == draft
                 SuggestionChips(
-                    chips = suggestions.products.map { product ->
+                    chips = suggestions.sets.map { template ->
+                        SuggestionChip(
+                            "set:${template.set.id}",
+                            stringResource(R.string.set_chip, template.set.name, template.items.size),
+                            onClick = if (latest) ({ viewModel.showProductSet(template, fromInput = true) }) else null,
+                            productSet = true,
+                        )
+                    } + suggestions.products.map { product ->
                         SuggestionChip(product.productId, product.label, product.state,
                             onClick = if (!latest) null else {
                                 {
@@ -300,9 +326,17 @@ internal fun ShoppingListScreen(
     if (showVoiceSettings && voiceOptions != null) VoiceSettingsScreen(voiceSettings, voiceOptions, settingsScope, viewModel) {
         showVoiceSettings = false
     }
+    if (showProductSets) {
+        val editingSet = setEditor
+        if (editingSet == null) ProductSetsScreen(productSets, viewModel) { showProductSets = false }
+        else ProductSetEditorScreen(
+            editingSet, catalog, viewModel, speech, voiceOptions, onMicrophone, onInterruptVoice, onAppSettings,
+        )
+    }
     preview?.let { PurchasePreviewDialog(it, viewModel) }
     LaunchedEffect(reveal) {
         if (reveal?.wasPurchased == true) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        if (reveal?.rows?.any { it.sourceSetId != null } == true) showProductSets = false
     }
     newSheetConfirmation?.let { activeCount ->
         AlertDialog(
@@ -323,6 +357,10 @@ internal fun ShoppingListScreen(
             catalog = catalog,
             onDismiss = viewModel::closeEditor,
             onSave = viewModel::saveItem,
+            onOpenDependentSets = {
+                viewModel.closeEditor()
+                showProductSets = true
+            },
             onDelete = viewModel::deleteItem,
             onRequestCatalogDeletion = viewModel::requestCatalogDeletion,
             onCancelCatalogDeletion = viewModel::cancelCatalogDeletion,
@@ -429,10 +467,14 @@ private fun ShoppingItemLabel(item: ShoppingItem, modifier: Modifier, nameModifi
                 fontSize = size.detail, lineHeight = size.detail * 1.4f,
             ))
         }
+        item.sourceSetName?.let { name ->
+            Text(stringResource(R.string.set_item_source, name), color = scheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = size.detail, lineHeight = size.detail * 1.4f))
+        }
     }
 }
 
-internal enum class ListIcon { Add, NoteAdd, More, Drag, Up, Down, Delete, Edit, Check, History, Microphone, Stop }
+internal enum class ListIcon { Add, NoteAdd, More, Drag, Up, Down, Delete, Edit, Check, History, Microphone, Stop, ProductSet }
 
 @Composable
 internal fun ShoppingListIcon(icon: ListIcon, description: String? = null, tint: Color? = null) {
@@ -468,6 +510,16 @@ internal fun ShoppingListIcon(icon: ListIcon, description: String? = null, tint:
             }
             ListIcon.More -> for (y in 6..18 step 6) {
                 drawCircle(color, radius = 1.6f * unit, center = Offset(12 * unit, y * unit))
+            }
+            ListIcon.ProductSet -> {
+                line(4, 7, 20, 7)
+                line(4, 7, 6, 20)
+                line(20, 7, 18, 20)
+                line(6, 20, 18, 20)
+                line(8, 7, 10, 4)
+                line(16, 7, 14, 4)
+                line(9, 11, 10, 16)
+                line(15, 11, 14, 16)
             }
             ListIcon.Drag -> {
                 line(6, 9, 18, 9)
@@ -523,7 +575,7 @@ internal fun ShoppingListIcon(icon: ListIcon, description: String? = null, tint:
     }
 }
 
-internal fun shoppingListText(items: List<ShoppingItem>): String = items
+internal fun shoppingListText(items: List<ShoppingItem>, setSuffix: (String) -> String): String = items
     .filterNot { it.isPurchased }
     .joinToString("\n") { item ->
         val amount = item.amount()
@@ -532,5 +584,6 @@ internal fun shoppingListText(items: List<ShoppingItem>): String = items
             append(item.displayName)
             if (amount.isNotEmpty()) append(" — ").append(amount)
             item.note?.let { append(" (").append(it).append(")") }
+            item.sourceSetName?.let { append(setSuffix(it)) }
         }
     }

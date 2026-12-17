@@ -28,10 +28,11 @@ internal interface ShoppingItemDao {
 
     @Query("""
         SELECT * FROM shopping_items
-        WHERE productId = :productId OR (nameKey = :nameKey AND (productId IS NULL OR :productId IS NULL))
+        WHERE sourceSetId IS :sourceSetId AND
+        (productId = :productId OR (nameKey = :nameKey AND (productId IS NULL OR :productId IS NULL)))
         ORDER BY isPurchased, sortKey, rowid
     """)
-    suspend fun matchingItems(productId: String?, nameKey: String): List<ShoppingItemEntity>
+    suspend fun matchingItems(productId: String?, nameKey: String, sourceSetId: String? = null): List<ShoppingItemEntity>
 
     @Query("SELECT * FROM shopping_items WHERE productId IS NULL ORDER BY sortKey, rowid")
     suspend fun unlinkedItems(): List<ShoppingItemEntity>

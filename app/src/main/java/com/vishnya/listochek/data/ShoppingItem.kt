@@ -15,6 +15,9 @@ internal data class ShoppingItem(
     val updatedAt: Long?,
     val productId: String? = null,
     val categoryId: String = "other",
+    val sourceSetId: String? = null,
+    val sourceSetName: String? = null,
+    val sourceIngredientId: String? = null,
 )
 
 private val nameWhitespace = Regex("[\\s\\p{Z}\\u0085]+")

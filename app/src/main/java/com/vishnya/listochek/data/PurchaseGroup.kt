@@ -17,7 +17,7 @@ internal sealed interface PurchaseGroupResult {
         val items get() = changes.map { it.after.toItem() }
         val added get() = changes.count { it.before == null }
         val updated get() = changes.size - added
-        val showUndo get() = changes.size > 1 || changes.any {
+        val showUndo get() = changes.size > 1 || changes.any { it.after.sourceSetId != null } || changes.any {
             it.before != null && (it.before.quantity != it.after.quantity || it.before.unit != it.after.unit ||
                 it.before.displayName != it.after.displayName || it.before.productId != it.after.productId ||
                 it.before.note != it.after.note)
@@ -25,6 +25,7 @@ internal sealed interface PurchaseGroupResult {
     }
     data class DuplicateReview(val candidates: Map<Int, List<PossibleDuplicate>>) : PurchaseGroupResult
     data class Conflict(val name: String, val aliasProblem: AliasProblem? = null) : PurchaseGroupResult
+    data class CorrectionConflict(val spelling: String) : PurchaseGroupResult
     data class NoteConflict(val index: Int, val note: NoteReview) : PurchaseGroupResult
 }
 

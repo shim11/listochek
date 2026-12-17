@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -25,11 +27,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -46,6 +51,7 @@ import com.vishnya.listochek.data.input.PossibleDuplicate
 import com.vishnya.listochek.data.input.PurchaseDraftRow
 import com.vishnya.listochek.data.input.PurchaseRowStatus
 import com.vishnya.listochek.data.input.exactMatch
+import com.vishnya.listochek.data.input.existingSetPurchase
 import com.vishnya.listochek.data.input.normalizeQuantity
 
 @Composable
@@ -68,6 +74,18 @@ internal fun PurchasePreviewDialog(preview: PurchasePreview, model: ShoppingList
                     style = MaterialTheme.typography.titleLarge,
                 )
                 LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (preview.rows.any { it.sourceSet != null }) {
+                        item {
+                            FlowRow {
+                                TextButton(onClick = { model.includeAllSetIngredients(true) }, enabled = !preview.saving) {
+                                    Text(stringResource(R.string.set_select_all))
+                                }
+                                TextButton(onClick = { model.includeAllSetIngredients(false) }, enabled = !preview.saving) {
+                                    Text(stringResource(R.string.set_select_none))
+                                }
+                            }
+                        }
+                    }
                     preview.recognition?.let { recognition ->
                         item {
                             Text(stringResource(R.string.input_original, preview.original))
@@ -81,13 +99,36 @@ internal fun PurchasePreviewDialog(preview: PurchasePreview, model: ShoppingList
                     }
                     itemsIndexed(preview.rows) { index, row ->
                         val addition = row.toAddition()
-                        val existing = items.orEmpty().firstOrNull { item ->
-                            addition.exactMatch(item.productId, item.displayName)
+                        val sourceSet = row.sourceSet
+                        val existing = if (sourceSet != null) addition.existingSetPurchase(items.orEmpty()) else
+                            items.orEmpty().filter { addition.exactMatch(it) }.minByOrNull { it.isPurchased }
+                        val firstInGroup = index == 0 || preview.rows[index - 1].sourceSet?.id != sourceSet?.id
+                        if (sourceSet != null && firstInGroup) {
+                            Text(sourceSet.name, style = MaterialTheme.typography.titleMedium)
+                            if (row.voiceSpelling != null) {
+                                val label = stringResource(R.string.voice_remember_correction)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(row.rememberVoice, { model.rememberSetCorrection(sourceSet.id, it) },
+                                        enabled = !preview.saving, modifier = Modifier.semantics { contentDescription = label })
+                                    Text(label)
+                                }
+                            }
+                        } else if (sourceSet == null && firstInGroup && preview.rows.any { it.sourceSet != null }) {
+                            Text(stringResource(R.string.set_ordinary_group), style = MaterialTheme.typography.titleMedium)
                         }
                         val implicitUnit = existing?.unit ?: stringResource(R.string.input_pieces).takeIf {
                             row.quantity.isNotEmpty() && normalizeQuantity(row.quantity)?.all(Char::isDigit) == true
                         }
-                        PreviewRow(index, row, implicitUnit, preview.saving, model)
+                        val setStatus = sourceSet?.let {
+                            when (existing?.isPurchased) {
+                                true -> R.string.set_already_purchased
+                                false -> R.string.set_already_active
+                                null -> R.string.set_missing
+                            }
+                        }
+                        androidx.compose.runtime.key(sourceSet?.ingredientId ?: index) {
+                            PreviewRow(index, row, implicitUnit.takeIf { sourceSet == null }, preview.saving, model, setStatus)
+                        }
                         preview.noteConflicts[index]?.let { note ->
                             Text(stringResource(R.string.input_note_conflict, note.existing.orEmpty(),
                                 note.incoming.orEmpty()), color = MaterialTheme.colorScheme.error)
@@ -205,10 +246,20 @@ private fun previewName(row: PurchaseDraftRow): String {
 @Composable
 private fun PreviewRow(
     index: Int, row: PurchaseDraftRow, implicitUnit: String?, saving: Boolean, model: ShoppingListViewModel,
+    setStatus: Int? = null,
 ) {
     var editing by rememberSaveable { mutableStateOf(false) }
+    val quantityView = remember { BringIntoViewRequester() }
+    LaunchedEffect(editing, row.included) {
+        if (editing && row.included && row.sourceSet != null) {
+            withFrameNanos { }
+            quantityView.bringIntoView()
+        }
+    }
     val size = LocalAppearance.current.size
     val include = stringResource(R.string.input_include, row.name)
+    val unitWithoutAmount = row.unit.isNotBlank() && row.quantity.isBlank() &&
+        row.sourceSet == null && !row.templateIngredient
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
         Checkbox(row.included, onCheckedChange = { model.includePurchase(index, it) },
             enabled = !saving, modifier = Modifier.semantics { contentDescription = include })
@@ -216,9 +267,9 @@ private fun PreviewRow(
             Text(row.name, style = MaterialTheme.typography.bodyLarge.copy(
                 fontSize = size.title, lineHeight = size.title * 1.4f,
             ))
-            val amount = if (row.quantity.isBlank()) ""
+            val amount = if (row.quantity.isBlank()) row.unit.takeUnless { unitWithoutAmount }.orEmpty()
                 else listOfNotNull(row.quantity, row.unit.ifBlank { implicitUnit.orEmpty() }.ifBlank { null }).joinToString(" ")
-            val status = stringResource(when (row.status) {
+            val status = stringResource(setStatus ?: when (row.status) {
                 PurchaseRowStatus.Catalog -> R.string.input_known
                 PurchaseRowStatus.New -> R.string.input_new
                 PurchaseRowStatus.Ambiguous -> R.string.input_ambiguous
@@ -239,7 +290,7 @@ private fun PreviewRow(
                 stringResource(R.string.input_original, row.original),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            OutlinedTextField(
+            if (row.sourceSet == null) OutlinedTextField(
                 value = row.name, onValueChange = {
                     editing = true
                     model.editPurchaseName(index, it)
@@ -248,19 +299,28 @@ private fun PreviewRow(
                 singleLine = true, enabled = !saving, modifier = Modifier.fillMaxWidth(),
             )
             if (row.needsReview) {
-                if (row.options.isNotEmpty()) Text(stringResource(
-                    if (row.voiceLanguage != null) R.string.voice_choose_product else R.string.input_options,
+                if (row.options.isNotEmpty() || row.setOptions.isNotEmpty()) Text(stringResource(
+                    when {
+                        row.setOptions.isNotEmpty() -> R.string.set_choose_target
+                        row.voiceLanguage != null -> R.string.voice_choose_product
+                        else -> R.string.input_options
+                    },
                 ))
                 for (choice in row.options) {
                     TextButton(onClick = { model.selectPurchase(index, choice) }, enabled = !saving) {
-                        Text(choice.name)
+                        Text(if (row.setOptions.isEmpty()) choice.name else stringResource(R.string.set_choice_product, choice.name))
+                    }
+                }
+                for (choice in row.setOptions) {
+                    TextButton(onClick = { model.selectSetPurchase(index, choice) }, enabled = !saving) {
+                        Text(stringResource(R.string.set_choice_template, choice.template.set.name, choice.template.items.size))
                     }
                 }
                 if (row.productId != null && row.options.isEmpty()) {
                     TextButton(onClick = { model.acceptPurchaseReview(index) }, enabled = !saving) {
                         Text(stringResource(R.string.input_accept_position))
                     }
-                } else {
+                } else if (row.setOptions.isEmpty() || row.options.isEmpty()) {
                     TextButton(onClick = { model.selectOwnPurchase(index) },
                         enabled = !saving && row.enteredName.any(Char::isLetter)) {
                         Text(if (row.voiceSpelling == null) stringResource(R.string.input_use_own)
@@ -272,7 +332,7 @@ private fun PreviewRow(
                 OutlinedTextField(
                     row.quantity, { model.editPurchaseQuantity(index, it) },
                     enabled = !saving, label = { Text(stringResource(R.string.input_quantity)) },
-                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    singleLine = true, modifier = Modifier.fillMaxWidth().bringIntoViewRequester(quantityView),
                     isError = row.quantity.isNotBlank() && normalizeQuantity(row.quantity) == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 )
@@ -280,7 +340,7 @@ private fun PreviewRow(
                     row.unit, { model.editPurchaseUnit(index, it) },
                     enabled = !saving, label = { Text(stringResource(R.string.input_unit)) },
                     singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    isError = row.unit.isNotBlank() && row.quantity.isBlank(),
+                    isError = unitWithoutAmount,
                 )
                 MeasureUnitMenu(row.unit, !saving) { model.editPurchaseUnit(index, it) }
                 OutlinedTextField(
@@ -289,13 +349,13 @@ private fun PreviewRow(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (row.quantity.isNotBlank() && normalizeQuantity(row.quantity) == null ||
-                    row.unit.isNotBlank() && row.quantity.isBlank()) {
+                    unitWithoutAmount) {
                     Text(stringResource(R.string.input_invalid_amount), color = MaterialTheme.colorScheme.error)
                 }
             }
         }
     }
-    if (row.voiceSpelling != null && row.productId != null && !row.needsReview) {
+    if (row.sourceSet == null && row.voiceSpelling != null && row.productId != null && !row.needsReview) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             val label = stringResource(R.string.voice_remember_correction)
             Checkbox(row.rememberVoice, onCheckedChange = { model.rememberVoiceCorrection(index, it) },

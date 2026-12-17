@@ -47,7 +47,8 @@ internal fun PurchaseMatcher.recognize(
 
 private fun alternativeScore(rows: List<PurchaseDraftRow>, confidence: Float?): Int =
     rows.sumOf { row ->
-        (if (row.productId != null) 3 else if (row.options.isNotEmpty()) 1 else -1) +
+        (if (row.productId != null || row.setMatch != null) 3
+            else if (row.options.isNotEmpty() || row.setOptions.isNotEmpty()) 1 else -1) +
             (if (row.needsReview) -3 else 0) +
             (if (row.quantity.isNotEmpty()) 2 else 0) +
             (if (row.unit.isNotEmpty()) 1 else 0) +
@@ -61,6 +62,7 @@ private fun preservesProducts(original: List<PurchaseDraftRow>, alternative: Lis
             itemNameKey(before.note) == itemNameKey(after.note) &&
             before.name.split(' ').size == after.name.split(' ').size &&
             (before.productId == null || before.productId == after.productId) &&
+            (before.setMatch == null || before.setMatch.template.set.id == after.setMatch?.template?.set?.id) &&
             (before.options.isEmpty() || before.options.any { it.productId == after.productId }) &&
             samePercentVariant(before.name, after.name) &&
             // Отрицание и неизвестное многословное название остаются доступны в исходном виде.

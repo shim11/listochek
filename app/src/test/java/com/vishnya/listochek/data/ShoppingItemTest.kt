@@ -25,12 +25,12 @@ class ShoppingItemTest {
         val items = listOf(
             item("Мука", "0,5", "кг", "для пирога"),
             item("Хлеб").copy(isPurchased = true),
-            item("Чай"),
+            item("Чай").copy(sourceSetId = "set-id", sourceSetName = "Завтрак"),
             item("Молоко", unit = "бутылка"),
         )
         assertEquals(
-            "• Мука — 0,5 кг (для пирога)\n• Чай\n• Молоко — бутылка",
-            shoppingListText(items),
+            "• Мука — 0,5 кг (для пирога)\n• Чай — для Завтрак\n• Молоко — бутылка",
+            shoppingListText(items) { " — для $it" },
         )
     }
 }
