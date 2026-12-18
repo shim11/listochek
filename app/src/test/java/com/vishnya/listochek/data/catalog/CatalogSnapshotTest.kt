@@ -25,6 +25,17 @@ class CatalogSnapshotTest {
     )
 
     @Test
+    fun historySearchMatchesCurrentNamesAndSynonymsWithoutFuzzyMatches() {
+        val search = CatalogSearch(listOf(
+            SearchProduct("milk", "Молоко", "dairy", setOf("молоко", "молочко")),
+            SearchProduct("cheese", "Сыр", "dairy", setOf("сыр", "сыр твёрдый")),
+        ))
+        assertEquals(listOf("milk"), search.historyMatches("молоч"))
+        assertEquals(listOf("cheese"), search.historyMatches("твёрдый"))
+        assertEquals(emptyList<String>(), search.historyMatches("молако"))
+    }
+
+    @Test
     fun querySortsMatchingCategoriesWithAndWithoutHistory() {
         assertEquals(listOf("dairy", "deli", "drinks"), catalog.findCategories("d").map { it.id })
     }

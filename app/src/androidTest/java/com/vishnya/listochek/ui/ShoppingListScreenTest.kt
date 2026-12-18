@@ -70,6 +70,208 @@ class ShoppingListScreenTest {
     )
 
     @Test
+    fun historySelectionSurvivesSearchAndModeChangeAndSupportsUndo(): Unit = withList(2, purchasedCount = 1) { repo, rows ->
+        val settings = AppearanceSettings(context)
+        val before = settings.historyByProduct.first()
+        val palette = settings.values.first().palette
+        try {
+            InstrumentationRegistry.getArguments().getString("testPalette")?.let {
+                settings.select(if (it == "dark") Palette.Dark else Palette.Paper)
+            }
+            settings.selectHistoryMode(false)
+            tap(bounds(description = "Действия со списком"))
+            tap(bounds(text = "История покупок"))
+            bounds(text = rows.last().displayName)
+            tap(bounds(description = "Выбрать покупку"))
+            bounds(text = "Добавить в список (1)")
+            tap(bounds(text = "По товарам"))
+            bounds(description = "Снять выбор покупки")
+            tap(bounds(text = "Поиск по названию"))
+            waitUntil { hasKeyboard() }
+            assertAboveKeyboard(bounds(text = "Добавить в список (1)"))
+            setEditable("Несуществующее")
+            bounds(text = "Покупки не найдены.")
+            bounds(text = "Добавить в список (1)")
+            tap(bounds(text = "Добавить в список (1)"))
+            repo.awaitItems("повторная покупка") { list -> list.none { it.isPurchased } }
+            assertEquals(1, repo.history.observeCount().first())
+            tap(bounds(text = "Отменить"))
+            repo.awaitItems("отмена повторной покупки") { list -> list.any { it.id == rows.last().id && it.isPurchased } }
+            assertEquals(1, repo.history.observeCount().first())
+        } finally {
+            settings.selectHistoryMode(before)
+            settings.select(palette)
+        }
+    }
+
+    @Test
+    fun backReturnsOneLevelThroughScreensDialogsAndKeyboard(): Unit = withList(1, purchasedCount = 1) { _, _ ->
+        fun open(label: String) {
+            clickVisible(description = "Действия со списком")
+            clickVisible(text = label)
+        }
+        fun main() { bounds(text = "Добавить товар") }
+
+        open("История покупок")
+        tap(bounds(text = "Поиск по названию"))
+        waitUntil { hasKeyboard() }
+        systemBack()
+        waitUntil { !hasKeyboard() }
+        bounds(text = "История покупок")
+        clickVisible(description = "Действия со списком")
+        clickVisible(text = "Очистить за период")
+        bounds(text = "Очистить историю за период")
+        systemBack()
+        bounds(text = "История покупок")
+        systemBack()
+        main()
+
+        open("Оформление")
+        bounds(text = "Готово")
+        systemBack()
+        main()
+        open("Наборы продуктов")
+        clickVisible(text = "Создать набор")
+        bounds(text = "Название набора")
+        systemBack()
+        bounds(text = "Наборы продуктов")
+        clickVisible(text = "Создать набор")
+        tap(bounds(text = "Название набора"))
+        waitUntil { hasKeyboard() }
+        setEditable("Несохранённый набор")
+        systemBack()
+        waitUntil { !hasKeyboard() }
+        systemBack()
+        bounds(text = "Не сохранять")
+        systemBack()
+        bounds(text = "Несохранённый набор")
+        systemBack()
+        clickVisible(text = "Не сохранять")
+        bounds(text = "Наборы продуктов")
+        systemBack()
+        main()
+
+        open("История покупок")
+        clickVisible(text = "Назад")
+        main()
+        open("Оформление")
+        clickVisible(text = "Готово")
+        main()
+    }
+
+    @Test
+    fun groupDetailsKeepSelectionAndSupportDeletion(): Unit = withList(2, purchasedCount = 1) { repo, rows ->
+        val settings = AppearanceSettings(context)
+        val previous = settings.historyByProduct.first()
+        try {
+            settings.selectHistoryMode(true)
+            clickVisible(description = "Действия со списком")
+            clickVisible(text = "История покупок")
+            val name = rows.last().displayName
+            clickVisible(text = name)
+            clickVisible(description = "Выбрать покупку")
+            bounds(text = "Добавить в список (1)")
+            assertEquals(1, ui.rootInActiveWindow.descendants().count { it.text?.toString() == name })
+            clickVisible(text = name)
+            bounds(text = "Добавить в список (1)")
+            clickVisible(text = name)
+            bounds(description = "Снять выбор покупки")
+            clickVisible(description = "Удалить покупку из истории")
+            bounds(text = "Удалить покупку из истории")
+            systemBack()
+            assertEquals(1, repo.history.observeCount().first())
+            clickVisible(description = "Удалить покупку из истории")
+            clickVisible(text = "Удалить")
+            bounds(text = "Здесь будут появляться товары, которые вы отметите купленными.")
+            assertEquals(0, repo.history.observeCount().first())
+            assertEquals(2, repo.observeItems().first().size)
+        } finally {
+            settings.selectHistoryMode(previous)
+        }
+    }
+
+    @Test
+    fun historyVariantCardKeepsSelectionOnCancelAndRepeatsChosenDetails(): Unit =
+        withList(0) { repo, _ ->
+            val settings = AppearanceSettings(context)
+            val previous = settings.historyByProduct.first()
+            try {
+                val milk = (repo.addItem("Молоко") as ItemWriteResult.Saved).item
+                repo.editItem(milk.id, milk.displayName, "2", "л", "Для кофе")
+                repo.setPurchased(milk.id, true)
+                repo.addItem(milk.displayName)
+                repo.editItem(milk.id, milk.displayName, "1", "л", "Для кофе")
+                repo.setPurchased(milk.id, true)
+                val before = repo.observeItems().first()
+                settings.selectHistoryMode(true)
+                clickVisible(description = "Действия со списком")
+                clickVisible(text = "История покупок")
+                clickVisible(text = milk.displayName)
+                tap(bounds(description = "Выбрать покупку"))
+                bounds(text = "Добавить в список (1)")
+                tap(bounds(description = "Выбрать покупку"))
+                clickVisible(text = "Добавить в список (2)")
+                bounds(text = "Какую покупку повторить?")
+                systemBack()
+                bounds(text = "Добавить в список (2)")
+                assertEquals(before, repo.observeItems().first())
+                clickVisible(text = "Добавить в список (2)")
+                clickVisible(text = "2 л")
+                val row = repo.awaitItems("выбранный вариант") { it.singleOrNull()?.isPurchased == false }.single()
+                assertEquals(listOf("2", "л", "Для кофе"), listOf(row.quantity, row.unit, row.note))
+                clickVisible(text = "Отменить")
+                repo.awaitItems("отмена выбора варианта") { it == before }
+            } finally {
+                settings.selectHistoryMode(previous)
+            }
+        }
+
+    @Test
+    fun periodConfirmationCanBeCancelledWithoutDeletion(): Unit = withList(1, purchasedCount = 1) { repo, _ ->
+        clickVisible(description = "Действия со списком")
+        clickVisible(text = "История покупок")
+        clickVisible(description = "Действия со списком")
+        clickVisible(text = "Очистить за период")
+        clickVisible(text = "7 дней")
+        bounds(text = "7 дней")
+        clickVisible(text = "Удалить")
+        bounds(text = "Записей к удалению: 1.")
+        systemBack()
+        bounds(text = "Очистить историю за период")
+        assertEquals(1, repo.history.observeCount().first())
+        clickVisible(text = "Удалить")
+        bounds(text = "Записей к удалению: 1.")
+        tap(bounds(text = "Удалить"))
+        bounds(text = "История очищена.")
+        assertEquals(0, repo.history.observeCount().first())
+        assertTrue(repo.observeItems().first().single().isPurchased)
+    }
+
+    @Test
+    fun informationMenuShowsAndCopiesInstalledVersion(): Unit = withList(0) { _, _ ->
+        @Suppress("DEPRECATION")
+        val installed = context.packageManager.getPackageInfo(context.packageName, 0)
+        val version = "Версия ${installed.versionName}"
+        val build = "Сборка ${androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(installed)}"
+        val news = "Новое в версии ${installed.versionName}"
+        clickVisible(description = "Действия со списком")
+        clickVisible(text = news)
+        bounds(text = news)
+        systemBack()
+        clickVisible(description = "Действия со списком")
+        clickVisible(text = "О Листочке")
+        bounds(text = version)
+        bounds(text = build)
+        clickVisible(text = "Скопировать версию")
+        val clipboard = context.getSystemService(ClipboardManager::class.java)
+        waitUntil { clipboard.primaryClip?.getItemAt(0)?.text?.toString() == "Листочек\n$version\n$build" }
+    }
+
+    private fun systemBack() {
+        AutoCloseInputStream(ui.executeShellCommand("input keyevent KEYCODE_BACK")).use { it.readBytes() }
+    }
+
+    @Test
     fun rapidInputPublishesLastRevealInSubmissionOrder(): Unit = runBlocking {
         val dbName = "rapid-${UUID.randomUUID()}.db"
         val database = ShoppingListDatabase.open(context, dbName)

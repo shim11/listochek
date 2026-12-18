@@ -1,4 +1,4 @@
-# id	category	priority	ru	he	en	aliases_ru	aliases_he	aliases_en
+# id	category	priority	ru	he	en	aliases_ru	aliases_he	aliases_en	aliases_ru_IL
 b0001	vegetables	100	Картофель	תפוחי אדמה	Potatoes	Картошка|Картошечка	תפוח אדמה
 b0002	vegetables	92	Помидоры	עגבניות	Tomatoes	Томаты|Помидор
 b0003	vegetables	88	Огурцы	מלפפונים	Cucumbers	Огурец
@@ -21,7 +21,7 @@ b0019	vegetables	24	Батат	בטטה		Сладкий картофель
 b0020	vegetables	20	Зелёный лук	בצל ירוק		Зеленый лук
 b0021	vegetables	16	Укроп	שמיר
 b0022	vegetables	12	Петрушка	פטרוזיליה
-b0023	vegetables	10	Кинза	כוסברה		Зелень кориандра
+b0023	vegetables	10	Кинза	כוסברה		Зелень кориандра			Кусбара
 b0024	vegetables	10	Базилик	בזיליקום
 b0025	vegetables	10	Руккола			Рукола
 b0026	vegetables	10	Шпинат	תרד

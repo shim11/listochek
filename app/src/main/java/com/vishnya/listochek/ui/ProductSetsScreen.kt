@@ -214,7 +214,7 @@ internal fun ProductSetEditorScreen(
         }
     }
     val latestMove by rememberUpdatedState(::move)
-    BackHandler(enabled = !state.saving, onBack = ::close)
+    BackHandler(onBack = ::close)
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.safeDrawingPadding().imePadding().padding(horizontal = 16.dp)) {
             LazyColumn(

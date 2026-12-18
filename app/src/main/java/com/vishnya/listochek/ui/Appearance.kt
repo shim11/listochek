@@ -83,6 +83,7 @@ internal val LocalAppearance = staticCompositionLocalOf { Appearance() }
 private val Context.store by preferencesDataStore("appearance")
 private val paletteKey = stringPreferencesKey("palette")
 private val sizeKey = stringPreferencesKey("list_size")
+private val historyModeKey = stringPreferencesKey("history_mode")
 
 internal class AppearanceSettings(context: Context) {
     private val store = context.applicationContext.store
@@ -93,6 +94,14 @@ internal class AppearanceSettings(context: Context) {
             Palette.entries.find { it.key == prefs[paletteKey] } ?: Palette.Paper,
             ListSize.entries.find { it.key == prefs[sizeKey] } ?: ListSize.Normal,
         )
+    }
+
+    val historyByProduct = store.data.catch { error ->
+        if (error is IOException) emit(emptyPreferences()) else throw error
+    }.map { it[historyModeKey] == "product" }
+
+    suspend fun selectHistoryMode(byProduct: Boolean) {
+        store.edit { it[historyModeKey] = if (byProduct) "product" else "date" }
     }
 
     suspend fun select(palette: Palette) { store.edit { it[paletteKey] = palette.key } }

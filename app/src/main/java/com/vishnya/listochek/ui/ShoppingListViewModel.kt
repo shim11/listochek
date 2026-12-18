@@ -4,6 +4,9 @@ import android.util.Log
 import android.os.SystemClock
 import androidx.annotation.StringRes
 import androidx.lifecycle.SavedStateHandle
+import com.vishnya.listochek.data.HistoryRepeatResult
+import com.vishnya.listochek.data.itemNameKey
+import com.vishnya.listochek.data.local.PurchaseHistoryEntity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vishnya.listochek.R
@@ -71,6 +74,75 @@ internal class ShoppingListViewModel(
         started = SharingStarted.Eagerly,
         initialValue = null,
     )
+
+    val historyOpen = savedState.getStateFlow("history_open", false)
+    private val mutableHistoryBusy = MutableStateFlow(false)
+    val historyBusy = mutableHistoryBusy.asStateFlow()
+    private val mutableHistoryVariants = MutableStateFlow<List<PurchaseHistoryEntity>>(emptyList())
+    val historyVariants = mutableHistoryVariants.asStateFlow()
+    private val mutableHistoryNote = MutableStateFlow<HistoryRepeatResult.NoteConflict?>(null)
+    val historyNote = mutableHistoryNote.asStateFlow()
+    private val approvedHistoryNotes = mutableMapOf<String, com.vishnya.listochek.data.input.NoteReview>()
+    private val mutableHistoryError = MutableStateFlow(false)
+    val historyError = mutableHistoryError.asStateFlow()
+
+    fun openHistory() { savedState["history_open"] = true }
+
+    fun closeHistory() {
+        if (mutableHistoryBusy.value) return
+        clearHistoryDialog()
+        approvedHistoryNotes.clear()
+        savedState["history_open"] = false
+    }
+
+    fun clearHistoryDialog() {
+        mutableHistoryVariants.value = emptyList()
+        mutableHistoryError.value = false
+        mutableHistoryNote.value = null
+    }
+
+    fun historyDates(query: String, count: Int, offset: Int) = repository.historyDates(itemNameKey(query), count, offset)
+    fun historyGroups(query: String, sort: Int, count: Int, offset: Int) = repository.historyGroups(itemNameKey(query), sort, count, offset)
+    fun historyPurchases(group: String, count: Int, offset: Int) = repository.history.purchases(group, count, offset)
+    fun historyTotal() = repository.history.observeCount()
+
+    suspend fun historyCount(start: Long, end: Long) = repository.history.count(start, end)
+    suspend fun deleteHistoryPurchase(id: String) = repository.deletePurchase(id)
+    suspend fun deleteHistoryPeriod(start: Long, end: Long) = repository.deletePurchasePeriod(start, end)
+    suspend fun existingHistoryIds(ids: List<String>): Set<String> =
+        ids.chunked(500).flatMap { repository.history.findAll(it) }.map { it.id }.toSet()
+
+    fun approveHistoryNote(ids: List<String>, conflict: HistoryRepeatResult.NoteConflict) {
+        approvedHistoryNotes[conflict.id] = conflict.note
+        repeatHistory(ids, continuing = true)
+    }
+
+    fun repeatHistory(ids: List<String>, continuing: Boolean = false) {
+        if (ids.isEmpty() || mutableHistoryBusy.value) return
+        mutableHistoryBusy.value = true
+        if (!continuing) approvedHistoryNotes.clear()
+        clearHistoryDialog()
+        write(onFailure = { mutableHistoryError.value = true }, showFailure = false) {
+            try {
+                when (val result = repository.repeatPurchases(ids, approvedHistoryNotes)) {
+                    is HistoryRepeatResult.Variants -> mutableHistoryVariants.value = result.purchases
+                    is HistoryRepeatResult.NoteConflict -> mutableHistoryNote.value = result
+                    HistoryRepeatResult.Changed -> mutableHistoryError.value = true
+                    is HistoryRepeatResult.Saved -> {
+                        val saved = result.group.items
+                        mutableReveal.value = ShoppingItemReveal(
+                            saved.first().id, wasPurchased = result.group.changes.any { it.before?.isPurchased == true },
+                            rows = saved, highlightIds = saved.map { it.id }.toSet(),
+                        )
+                        showPurchaseUndo(result.group)
+                        savedState["history_open"] = false
+                    }
+                }
+            } finally {
+                mutableHistoryBusy.value = false
+            }
+        }
+    }
 
     val draft: StateFlow<String> = savedState.getStateFlow(DRAFT, "")
     private var draftRevision = 0
@@ -508,19 +580,23 @@ internal class ShoppingListViewModel(
                     saved.first().id, wasPurchased = wasPurchased, rows = saved, highlightIds = highlight,
                 )
                 if (result.showUndo || selected.size > 1) {
+                    showPurchaseUndo(result)
+                }
+            }
+        }
+    }
+
+    private fun showPurchaseUndo(result: PurchaseGroupResult.Saved) {
+        mutableNotice.value = ShoppingListNotice(
+            R.string.input_saved, R.string.undo, restoredCount = result.added, skippedCount = result.updated,
+        ) {
+            write {
+                val undo = repository.undoPurchases(result)
+                if (undo.listConflicts > 0 || undo.catalogConflicts > 0) {
                     mutableNotice.value = ShoppingListNotice(
-                        R.string.input_saved, R.string.undo, restoredCount = result.added, skippedCount = result.updated,
-                    ) {
-                        write {
-                            val undo = repository.undoPurchases(result)
-                            if (undo.listConflicts > 0 || undo.catalogConflicts > 0) {
-                                mutableNotice.value = ShoppingListNotice(
-                                    R.string.input_undo_conflicts,
-                                    restoredCount = undo.listConflicts, skippedCount = undo.catalogConflicts,
-                                )
-                            }
-                        }
-                    }
+                        R.string.input_undo_conflicts,
+                        restoredCount = undo.listConflicts, skippedCount = undo.catalogConflicts,
+                    )
                 }
             }
         }

@@ -53,7 +53,7 @@ internal class CatalogSnapshot(
         builtin.products.filter { it.region == null || it.region in settings.regions }
             .map { product ->
                 val names = product.names.filterKeys { it in settings.searchLanguages }.values
-                val terms = names + product.aliases.filterKeys { it in settings.searchLanguages }.values.flatten() +
+                val terms = names + product.searchAliases(settings) +
                     aliasesByProduct[product.id].orEmpty().map { it.name }
                 val preference = preference(product.id)
                 val label = preference.preferredName ?: product.label(settings.interfaceLanguage)
@@ -73,10 +73,12 @@ internal class CatalogSnapshot(
                 put(key, get(key).orEmpty() + id)
             }
         }
-        builtin.products.forEach { record(it.id, it.names.values + it.aliases.values.flatten()) }
+        builtin.products.forEach { record(it.id, it.names.values + it.aliases.values.flatten() + it.searchAliases(settings)) }
         users.forEach { record(it.id, listOf(it.name)) }
         aliases.forEach { record(it.productId, listOf(it.name)) }
     }
+
+    fun historyMatches(query: String): List<String> = search.historyMatches(query)
 
     fun resolve(name: String): String? {
         val key = itemNameKey(name)
@@ -154,7 +156,7 @@ internal class CatalogSnapshot(
     fun aliases(productId: String?): List<AliasOption> {
         val product = builtins[productId]
         val names = product?.let { it.names.values.filter { name -> name != it.names["ru"] } }.orEmpty()
-        return (names + product?.aliases?.values.orEmpty().flatten()).map { AliasOption(it, false) } +
+        return (names + (product?.aliases?.values.orEmpty().flatten() + product?.searchAliases(settings).orEmpty()).distinct()).map { AliasOption(it, false) } +
             aliasesByProduct[productId].orEmpty().sortedBy { it.nameKey }.map { AliasOption(it.name, true) }
     }
 

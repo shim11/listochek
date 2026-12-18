@@ -41,6 +41,10 @@ internal class CatalogSearch(private val products: List<SearchProduct>) {
         }
     }
 
+    fun historyMatches(query: String): List<String> =
+        products.asSequence().filter { query in itemNameKey(it.label) || it.terms.any { term -> query in term } }
+            .map { it.id }.take(900).toList()
+
     fun exact(name: String): String? = owners(name).singleOrNull()
 
     fun owners(name: String): List<String> =

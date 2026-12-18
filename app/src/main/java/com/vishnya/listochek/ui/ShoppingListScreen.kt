@@ -100,6 +100,7 @@ internal fun ShoppingListScreen(
     onInterruptVoice: () -> Unit,
     onAppSettings: () -> Unit,
 ) {
+    val historyOpen by viewModel.historyOpen.collectAsStateWithLifecycle()
     var showAppearance by rememberSaveable { mutableStateOf(false) }
     var showVoiceSettings by rememberSaveable { mutableStateOf(false) }
     var showProductSets by rememberSaveable { mutableStateOf(false) }
@@ -124,6 +125,8 @@ internal fun ShoppingListScreen(
     val snackbar = remember { SnackbarHostState() }
     val context = LocalContext.current
     val resources = LocalResources.current
+    val version = remember(context) { InstalledVersion.read(context) }
+    var infoPage by rememberSaveable { mutableStateOf<AppInfoPage?>(null) }
     val view = LocalView.current
     val keyboard = LocalSoftwareKeyboardController.current
     val inputFocus = remember { FocusRequester() }
@@ -160,179 +163,209 @@ internal fun ShoppingListScreen(
         viewModel.finishNotice(current, result == SnackbarResult.ActionPerformed)
     }
 
-    Scaffold(
-        modifier = Modifier.imePadding().then(
-            if (showAppearance || showVoiceSettings || showProductSets) Modifier.clearAndSetSemantics {} else Modifier,
-        ),
-        snackbarHost = { SnackbarHost(snackbar) },
-    ) { contentPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(contentPadding)
-                .padding(horizontal = 16.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
-                verticalAlignment = Alignment.CenterVertically,
+    Box(Modifier.fillMaxSize()) {
+        Scaffold(
+            modifier = Modifier.imePadding().then(
+                if (historyOpen || showAppearance || showVoiceSettings || showProductSets) Modifier.clearAndSetSemantics {} else Modifier,
+            ),
+            snackbarHost = { SnackbarHost(snackbar) },
+        ) { contentPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(contentPadding)
+                    .padding(horizontal = 16.dp),
             ) {
-                Text(
-                    text = stringResource(R.string.app_name),
-                    style = MaterialTheme.typography.headlineSmall,
-                    modifier = Modifier.weight(1f),
-                )
-                val newSheetLabel = stringResource(R.string.new_sheet)
-                TooltipBox(
-                    positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                    tooltip = { PlainTooltip { Text(newSheetLabel) } },
-                    state = rememberTooltipState(),
+                Row(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = viewModel::startNewSheet, enabled = !listActionBusy && items.orEmpty().isNotEmpty()) {
-                        ShoppingListIcon(ListIcon.NoteAdd, newSheetLabel)
-                    }
-                }
-                Box {
-                    IconButton(onClick = { showMenu = true }) {
-                        ShoppingListIcon(ListIcon.More, stringResource(R.string.list_actions))
-                    }
-                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.product_sets)) },
-                            onClick = {
-                                showMenu = false
-                                keyboard?.hide()
-                                onInterruptVoice()
-                                showProductSets = true
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.appearance)) },
-                            onClick = {
-                                showMenu = false
-                                keyboard?.hide()
-                                onInterruptVoice()
-                                showAppearance = true
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.voice_settings)) },
-                            enabled = voiceOptions != null,
-                            onClick = {
-                                showMenu = false
-                                keyboard?.hide()
-                                onInterruptVoice()
-                                showVoiceSettings = true
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.share_list)) },
-                            enabled = active.isNotEmpty(),
-                            onClick = {
-                                showMenu = false
-                                val send = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, shoppingListText(active) { name ->
-                                        resources.getString(R.string.set_export_suffix, name)
-                                    })
-                                }
-                                context.startActivity(Intent.createChooser(send, null))
-                            },
-                        )
-                    }
-                }
-            }
-
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = viewModel::changeDraft,
-                    modifier = Modifier.weight(1f).focusRequester(inputFocus),
-                    placeholder = { Text(stringResource(R.string.new_item)) },
-                    singleLine = true,
-                    shape = MaterialTheme.shapes.medium,
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.Sentences,
-                        imeAction = ImeAction.Done,
-                    ),
-                    keyboardActions = KeyboardActions(onDone = { if (!recording) viewModel.addItem(mode = addMode) }),
-                    trailingIcon = {
-                        val label = stringResource(R.string.add_item)
-                        IconButton(
-                            modifier = Modifier.semantics { contentDescription = label },
-                            enabled = !recording && cleanItemName(draft).isNotEmpty(),
-                            onClick = { viewModel.addItem(mode = addMode) },
-                        ) {
-                            ShoppingListIcon(ListIcon.Add)
+                    Text(
+                        text = stringResource(R.string.app_name),
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    val newSheetLabel = stringResource(R.string.new_sheet)
+                    TooltipBox(
+                        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                        tooltip = { PlainTooltip { Text(newSheetLabel) } },
+                        state = rememberTooltipState(),
+                    ) {
+                        IconButton(onClick = viewModel::startNewSheet, enabled = !listActionBusy && items.orEmpty().isNotEmpty()) {
+                            ShoppingListIcon(ListIcon.NoteAdd, newSheetLabel)
                         }
-                    },
-                )
-                MicrophoneButton(speech, enabled = voiceOptions != null && preview == null && editor == null) {
-                    voiceOptions?.let { options -> onMicrophone(options, it) }
+                    }
+                    Box {
+                        IconButton(onClick = { showMenu = true }) {
+                            ShoppingListIcon(ListIcon.More, stringResource(R.string.list_actions))
+                        }
+                        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.purchase_history)) },
+                                onClick = {
+                                    showMenu = false
+                                    keyboard?.hide()
+                                    onInterruptVoice()
+                                    viewModel.openHistory()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.product_sets)) },
+                                onClick = {
+                                    showMenu = false
+                                    keyboard?.hide()
+                                    onInterruptVoice()
+                                    showProductSets = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.appearance)) },
+                                onClick = {
+                                    showMenu = false
+                                    keyboard?.hide()
+                                    onInterruptVoice()
+                                    showAppearance = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.voice_settings)) },
+                                enabled = voiceOptions != null,
+                                onClick = {
+                                    showMenu = false
+                                    keyboard?.hide()
+                                    onInterruptVoice()
+                                    showVoiceSettings = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.share_list)) },
+                                enabled = active.isNotEmpty(),
+                                onClick = {
+                                    showMenu = false
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, shoppingListText(active) { name ->
+                                            resources.getString(R.string.set_export_suffix, name)
+                                        })
+                                    }
+                                    context.startActivity(Intent.createChooser(send, null))
+                                },
+                            )
+                            HorizontalDivider()
+                            AppInfoPage.entries.forEach { page ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(if (page == AppInfoPage.News) stringResource(R.string.app_info_news, version.name)
+                                            else stringResource(R.string.app_info_about))
+                                    },
+                                    onClick = {
+                                        showMenu = false
+                                        keyboard?.hide()
+                                        onInterruptVoice()
+                                        infoPage = page
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
-            }
-            VoiceStatus(speech, onAppSettings)
-            if (!recording && cleanItemName(draft).isNotEmpty() &&
-                (suggestions.products.isNotEmpty() || suggestions.sets.isNotEmpty())) {
-                val latest = suggestions.text == draft
-                SuggestionChips(
-                    chips = suggestions.sets.map { template ->
-                        SuggestionChip(
-                            "set:${template.set.id}",
-                            stringResource(R.string.set_chip, template.set.name, template.items.size),
-                            onClick = if (latest) ({ viewModel.showProductSet(template, fromInput = true) }) else null,
-                            productSet = true,
-                        )
-                    } + suggestions.products.map { product ->
-                        SuggestionChip(product.productId, product.label, product.state,
-                            onClick = if (!latest) null else {
-                                {
-                                    viewModel.addItem(product)
-                                    inputFocus.requestFocus()
-                                    keyboard?.show()
-                                }
-                            })
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = viewModel::changeDraft,
+                        modifier = Modifier.weight(1f).focusRequester(inputFocus),
+                        placeholder = { Text(stringResource(R.string.new_item)) },
+                        singleLine = true,
+                        shape = MaterialTheme.shapes.medium,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Sentences,
+                            imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { if (!recording) viewModel.addItem(mode = addMode) }),
+                        trailingIcon = {
+                            val label = stringResource(R.string.add_item)
+                            IconButton(
+                                modifier = Modifier.semantics { contentDescription = label },
+                                enabled = !recording && cleanItemName(draft).isNotEmpty(),
+                                onClick = { viewModel.addItem(mode = addMode) },
+                            ) {
+                                ShoppingListIcon(ListIcon.Add)
+                            }
+                        },
+                    )
+                    MicrophoneButton(speech, enabled = voiceOptions != null && preview == null && editor == null) {
+                        voiceOptions?.let { options -> onMicrophone(options, it) }
+                    }
+                }
+                VoiceStatus(speech, onAppSettings)
+                if (!recording && cleanItemName(draft).isNotEmpty() &&
+                    (suggestions.products.isNotEmpty() || suggestions.sets.isNotEmpty())) {
+                    val latest = suggestions.text == draft
+                    SuggestionChips(
+                        chips = suggestions.sets.map { template ->
+                            SuggestionChip(
+                                "set:${template.set.id}",
+                                stringResource(R.string.set_chip, template.set.name, template.items.size),
+                                onClick = if (latest) ({ viewModel.showProductSet(template, fromInput = true) }) else null,
+                                productSet = true,
+                            )
+                        } + suggestions.products.map { product ->
+                            SuggestionChip(product.productId, product.label, product.state,
+                                onClick = if (!latest) null else {
+                                    {
+                                        viewModel.addItem(product)
+                                        inputFocus.requestFocus()
+                                        keyboard?.show()
+                                    }
+                                })
+                        },
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        maxRows = 2,
+                    )
+                }
+                ShoppingItems(
+                    active = active,
+                    purchased = purchased,
+                    loaded = items != null,
+                    showPurchased = showPurchased,
+                    onPurchasedSectionClick = { showPurchased = !showPurchased },
+                    onClearPurchased = viewModel::clearPurchased,
+                    clearPurchasedEnabled = !listActionBusy,
+                    showDragHandles = true,
+                    pendingMove = pendingMove,
+                    reveal = reveal,
+                    onRevealShown = viewModel::finishReveal,
+                    onMove = viewModel::moveItem,
+                    onToggle = { item ->
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        viewModel.togglePurchased(item)
                     },
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                    maxRows = 2,
+                    onEdit = viewModel::openEditor,
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp),
                 )
             }
-            ShoppingItems(
-                active = active,
-                purchased = purchased,
-                loaded = items != null,
-                showPurchased = showPurchased,
-                onPurchasedSectionClick = { showPurchased = !showPurchased },
-                onClearPurchased = viewModel::clearPurchased,
-                clearPurchasedEnabled = !listActionBusy,
-                showDragHandles = true,
-                pendingMove = pendingMove,
-                reveal = reveal,
-                onRevealShown = viewModel::finishReveal,
-                onMove = viewModel::moveItem,
-                onToggle = { item ->
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    viewModel.togglePurchased(item)
-                },
-                onEdit = viewModel::openEditor,
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp),
-            )
+        }
+        when {
+            historyOpen -> PurchaseHistoryScreen(viewModel, settings)
+            showAppearance -> AppearanceScreen(settings) { showAppearance = false }
+            showVoiceSettings && voiceOptions != null -> VoiceSettingsScreen(
+                voiceSettings, voiceOptions, settingsScope, viewModel,
+            ) { showVoiceSettings = false }
+            showProductSets -> {
+                val editingSet = setEditor
+                if (editingSet == null) ProductSetsScreen(productSets, viewModel) { showProductSets = false }
+                else ProductSetEditorScreen(
+                    editingSet, catalog, viewModel, speech, voiceOptions, onMicrophone, onInterruptVoice, onAppSettings,
+                )
+            }
         }
     }
-    if (showAppearance) AppearanceScreen(settings) { showAppearance = false }
-    if (showVoiceSettings && voiceOptions != null) VoiceSettingsScreen(voiceSettings, voiceOptions, settingsScope, viewModel) {
-        showVoiceSettings = false
-    }
-    if (showProductSets) {
-        val editingSet = setEditor
-        if (editingSet == null) ProductSetsScreen(productSets, viewModel) { showProductSets = false }
-        else ProductSetEditorScreen(
-            editingSet, catalog, viewModel, speech, voiceOptions, onMicrophone, onInterruptVoice, onAppSettings,
-        )
-    }
+    infoPage?.let { AppInfoDialog(it, version) { infoPage = null } }
     preview?.let { PurchasePreviewDialog(it, viewModel) }
     LaunchedEffect(reveal) {
         if (reveal?.wasPurchased == true) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)

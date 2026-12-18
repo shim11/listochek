@@ -24,9 +24,14 @@ internal data class CatalogProduct(
     val region: String?,
     val names: Map<String, String>,
     val aliases: Map<String, List<String>> = emptyMap(),
+    val israeliRussianAliases: List<String> = emptyList(),
 ) {
     fun label(language: String) = names[language] ?: names.getValue("ru")
 }
+
+internal fun CatalogProduct.searchAliases(settings: CatalogSettings): List<String> =
+    aliases.filterKeys { it in settings.searchLanguages }.values.flatten() +
+        israeliRussianAliases.takeIf { "IL" in settings.regions && "ru" in settings.searchLanguages }.orEmpty()
 
 internal data class BuiltinCatalog(
     val version: Int,
@@ -41,7 +46,7 @@ internal data class BuiltinCatalog(
                 if (product.region != null && product.region !in settings.regions) emptyList()
                 else {
                     val terms = product.names.filterKeys { it in settings.searchLanguages }.values +
-                        product.aliases.filterKeys { it in settings.searchLanguages }.values.flatten()
+                        product.searchAliases(settings)
                     terms.map { VoiceName(product.id, it) }
                 }
             })
@@ -70,7 +75,9 @@ internal data class BuiltinCatalog(
                     val aliases = listOf("ru", "he", "en").mapIndexed { i, language ->
                         language to cells.getOrNull(6 + i).orEmpty().split('|').filter(String::isNotBlank)
                     }.toMap()
-                    CatalogProduct(id, categoryId, popularity.toInt(), scope.takeUnless { it == "base" }, names, aliases)
+                    val israeliAliases = cells.getOrNull(9).orEmpty().split('|').filter(String::isNotBlank)
+                    CatalogProduct(id, categoryId, popularity.toInt(), scope.takeUnless { it == "base" },
+                        names, aliases, israeliAliases)
                 }
             }
             val version = index.first().toInt()

@@ -1,6 +1,7 @@
 package com.vishnya.listochek.data
 
 import com.vishnya.listochek.data.input.NoteReview
+import com.vishnya.listochek.data.input.SetIngredientSource
 import com.vishnya.listochek.data.input.NewVoiceCorrection
 import com.vishnya.listochek.data.input.conflictingPurchaseNotes
 import com.vishnya.listochek.data.input.mergePurchaseNotes
@@ -27,6 +28,7 @@ import com.vishnya.listochek.data.input.purchaseNameKey
 import com.vishnya.listochek.data.local.UserAlias
 import com.vishnya.listochek.data.local.UserCategory
 import com.vishnya.listochek.data.local.UserProduct
+import com.vishnya.listochek.data.local.PurchaseHistoryEntity
 import com.vishnya.listochek.data.local.ShoppingItemEntity
 import com.vishnya.listochek.data.local.ShoppingListDatabase
 import java.util.UUID
@@ -75,6 +77,7 @@ internal class ShoppingListRepository(
     private val catalogDao = database.userCatalogDao()
     private val corrections = database.voiceCorrectionDao()
     private val sets = database.productSetDao()
+    val history = database.purchaseHistoryDao()
 
     fun observeProductSets(): Flow<List<ProductSetTemplate>> = sets.observeAll()
 
@@ -233,6 +236,55 @@ internal class ShoppingListRepository(
         else ItemWriteResult.Repeated(change.after.toItem(), change.before.isPurchased)
     }
 
+    private suspend fun historyCatalogMatches(query: String): List<String> =
+        if (query.isEmpty()) emptyList() else catalog().historyMatches(query)
+
+    fun historyDates(query: String, limit: Int, offset: Int) = flow {
+        emitAll(history.dates(query, historyCatalogMatches(query), limit, offset))
+    }.flowOn(Dispatchers.Default)
+
+    fun historyGroups(query: String, sort: Int, limit: Int, offset: Int) = flow {
+        emitAll(history.groups(query, historyCatalogMatches(query), sort, limit, offset))
+    }.flowOn(Dispatchers.Default)
+
+    suspend fun repeatPurchases(ids: List<String>, approvedNotes: Map<String, NoteReview> = emptyMap()): HistoryRepeatResult {
+        initialize()
+        return try {
+            database.withTransaction {
+                val byId = ids.distinct().chunked(500).flatMap { history.findAll(it) }.associateBy { it.id }
+                if (ids.isEmpty() || ids.any { it !in byId }) return@withTransaction HistoryRepeatResult.Changed
+                val additions = ids.distinct().map { id ->
+                    val row = byId.getValue(id)
+                    val source = if (row.sourceSetId != null && row.sourceIngredientId != null) {
+                        SetIngredientSource(row.sourceSetId, row.sourceSetName.orEmpty(), row.sourceIngredientId, true)
+                    } else null
+                    PurchaseAddition(row.displayName, row.productId, row.quantity, row.unit,
+                        explicitName = true, note = row.note, sourceSet = source, history = row, reviewedNote = approvedNotes[id])
+                }
+                when (val result = addPurchases(additions, reviewPotential = false)) {
+                    is PurchaseGroupResult.Saved -> HistoryRepeatResult.Saved(result)
+                    else -> HistoryRepeatResult.Changed
+                }
+            }
+        } catch (conflict: HistoryVariantsConflict) {
+            HistoryRepeatResult.Variants(conflict.purchases)
+        } catch (conflict: HistoryNoteConflict) {
+            HistoryRepeatResult.NoteConflict(conflict.id, conflict.note)
+        }
+    }
+
+    private class HistoryNoteConflict(val id: String, val note: NoteReview) : RuntimeException()
+    private class HistoryVariantsConflict(val purchases: List<PurchaseHistoryEntity>) : RuntimeException()
+
+    // Снимок использует те же правила идентичности. Известные разные товары
+    // и разные ингредиенты набора остаются самостоятельными.
+    private fun PurchaseAddition.matchesHistory(
+        otherId: String?, otherName: String, setId: String?, ingredientId: String?,
+    ): Boolean {
+        if (productId != null && otherId != null && productId != otherId) return false
+        return exactMatch(otherId, otherName, setId, ingredientId)
+    }
+
     suspend fun addPurchases(
         additions: List<PurchaseAddition>,
         keepSuggestionLabel: Boolean = false,
@@ -258,27 +310,44 @@ internal class ShoppingListRepository(
                             corrections.get(learned.language, learned.spellingKey) != learned)) {
                         throw PurchaseConflict(PurchaseGroupResult.Conflict(learned.spelling))
                     }
-                    if (addition.sourceSet != null && templates.none { it.set.id == addition.sourceSet.id }) {
+                    if (addition.history == null && addition.sourceSet != null && templates.none { it.set.id == addition.sourceSet.id }) {
                         throw PurchaseConflict(PurchaseGroupResult.Conflict(addition.sourceSet.name))
                     }
-                    if (!keepSuggestionLabel &&
+                    if (addition.history == null && !keepSuggestionLabel &&
                         (addition.productId != null && selected == null ||
                             addition.useOwnName && owners.size == 1 ||
                             selected == null && owners.size > 1)) {
                         throw PurchaseConflict(PurchaseGroupResult.Conflict(name))
                     }
-                    val product = if (addition.useOwnName) null else selected ?: catalog.resolve(name)
+                    val product = when {
+                        addition.history != null -> selected ?: owners.singleOrNull()
+                        addition.useOwnName -> null
+                        else -> selected ?: catalog.resolve(name)
+                    }
                     val normalized = addition.copy(name = name, productId = product,
                         previewIndex = addition.previewIndex.takeIf { it >= 0 } ?: index)
                     val key = merged.entries.firstOrNull { (_, existing) ->
-                        normalized.exactMatch(existing.productId, existing.name,
+                        if (addition.history != null) normalized.matchesHistory(existing.productId, existing.name,
+                            existing.history?.sourceSetId, existing.history?.sourceIngredientId)
+                        else normalized.exactMatch(existing.productId, existing.name,
                             existing.sourceSet?.id, existing.sourceSet?.ingredientId)
-                    }?.key ?: if (normalized.sourceSet == null) {
+                    }?.key ?: if (addition.history == null && normalized.sourceSet == null) {
                         merged.entries.firstOrNull { (_, existing) ->
                             existing.sourceSet == null && purchaseNameKey(existing.name) == purchaseNameKey(name)
                         }?.key ?: index
                     } else index
-                    merged[key] = merged[key]?.let { mergePurchases(it, normalized) } ?: normalized
+                    val prior = merged[key]
+                    val earlier = prior?.history
+                    val incoming = normalized.history
+                    if (earlier != null && incoming != null) {
+                        if (earlier.quantity != incoming.quantity || earlier.unit != incoming.unit ||
+                            earlier.note != incoming.note || earlier.displayName != incoming.displayName ||
+                            earlier.categoryId != incoming.categoryId || earlier.sourceSetName != incoming.sourceSetName) {
+                            throw HistoryVariantsConflict(listOf(earlier, incoming))
+                        }
+                    } else {
+                        merged[key] = prior?.let { mergePurchases(it, normalized) } ?: normalized
+                    }
                     addition.alias?.let { aliases.getOrPut(key) { mutableListOf() }.add(it) }
                     addition.voiceCorrection?.let { voiceRequests.getOrPut(key) { mutableListOf() }.add(it) }
                 }
@@ -312,6 +381,7 @@ internal class ShoppingListRepository(
                     val (key, addition, replacement) = purchase
                     val nameKey = itemNameKey(addition.name)
                     val selected = addition.productId
+                    val snapshot = addition.history
                     val sourceSet = addition.sourceSet
                     val label = when {
                         keepSuggestionLabel -> catalog.preferredUserName(selected) ?: addition.name
@@ -321,7 +391,11 @@ internal class ShoppingListRepository(
                     }
                     val labeledAddition = addition.copy(name = label)
                     val labelKey = itemNameKey(label)
-                    val duplicate = replacement ?: if (sourceSet != null) {
+                    val duplicate = replacement ?: if (snapshot != null) {
+                        originalRows.filter { row ->
+                            addition.matchesHistory(row.productId, row.displayName, row.sourceSetId, row.sourceIngredientId)
+                        }.minByOrNull { it.isPurchased }
+                    } else if (sourceSet != null) {
                         addition.existingSetPurchase(originalRows.map(ShoppingItemEntity::toItem))?.let { match ->
                             originalRows.first { it.id == match.id }
                         }
@@ -337,11 +411,17 @@ internal class ShoppingListRepository(
                         }.minByOrNull { it.isPurchased }
                     }
                     val noteCheck = NoteReview(duplicate?.note, addition.note)
-                    if (sourceSet == null && conflictingPurchaseNotes(noteCheck.existing, noteCheck.incoming) &&
+                    if (snapshot == null && sourceSet == null && conflictingPurchaseNotes(noteCheck.existing, noteCheck.incoming) &&
                         addition.reviewedNote != noteCheck) {
                         throw PurchaseConflict(PurchaseGroupResult.NoteConflict(addition.previewIndex, noteCheck))
                     }
+                    if (snapshot != null && duplicate?.isPurchased == false &&
+                        conflictingPurchaseNotes(noteCheck.existing, noteCheck.incoming) && addition.reviewedNote != noteCheck) {
+                        throw HistoryNoteConflict(snapshot.id, noteCheck)
+                    }
                     val nextNote = when {
+                        snapshot != null && duplicate?.isPurchased != false -> snapshot.note
+                        snapshot != null -> mergePurchaseNotes(duplicate?.note, addition.note)
                         sourceSet != null -> addition.note
                         addition.note == null -> duplicate?.note
                         else -> mergePurchaseNotes(duplicate?.note, addition.note)
@@ -395,26 +475,31 @@ internal class ShoppingListRepository(
                     val placement = if (planned.size == 1 && duplicate != null &&
                         (firstActive == null || firstActive.id == duplicate.id)) duplicate.sortKey else sortKey
                     sortKey++
-                    val nextQuantity = if (sourceSet != null) addition.quantity else addition.quantity ?: duplicate?.quantity
-                    val nextUnit = if (sourceSet != null) addition.unit else if (addition.quantity == null) duplicate?.unit
+                    val nextQuantity = if (snapshot != null || sourceSet != null) addition.quantity else addition.quantity ?: duplicate?.quantity
+                    val nextUnit = if (snapshot != null || sourceSet != null) addition.unit else if (addition.quantity == null) duplicate?.unit
                         else addition.unit ?: duplicate?.unit ?: "шт.".takeIf { addition.quantity.all(Char::isDigit) }
+                    val category = snapshot?.categoryId?.takeIf { catalog.category(it) != null }
+                        ?: catalog.categoryId(productId)
                     val row = if (duplicate == null) {
                         ShoppingItemEntity(
                             id = UUID.randomUUID().toString(), displayName = label, nameKey = labelKey,
                             quantity = nextQuantity, unit = nextUnit, note = nextNote, isPurchased = false,
                             sortKey = placement, createdAt = now, updatedAt = now, productId = productId,
-                            categoryId = catalog.categoryId(productId),
-                            sourceSetId = sourceSet?.id, sourceSetName = sourceSet?.name,
-                            sourceIngredientId = sourceSet?.ingredientId,
+                            categoryId = category,
+                            sourceSetId = snapshot?.sourceSetId ?: sourceSet?.id,
+                            sourceSetName = snapshot?.sourceSetName ?: sourceSet?.name,
+                            sourceIngredientId = snapshot?.sourceIngredientId ?: sourceSet?.ingredientId,
                         ).also { dao.insert(it) }
                     } else {
                         duplicate.copy(
-                            isPurchased = false, sortKey = placement, quantity = nextQuantity, unit = nextUnit, note = nextNote,
-                            displayName = if (replacement == null) duplicate.displayName else label,
-                            nameKey = if (replacement == null) duplicate.nameKey else labelKey,
+                            isPurchased = false, currentPurchaseHistoryId = null, sortKey = placement, quantity = nextQuantity, unit = nextUnit, note = nextNote,
+                            displayName = if (replacement == null && snapshot == null) duplicate.displayName else label,
+                            nameKey = if (replacement == null && snapshot == null) duplicate.nameKey else labelKey,
+                            categoryId = if (snapshot == null) duplicate.categoryId else category,
+                            sourceSetName = if (snapshot == null) duplicate.sourceSetName else snapshot.sourceSetName,
                             productId = productId,
-                            sourceIngredientId = sourceSet?.ingredientId ?: duplicate.sourceIngredientId,
-                            updatedAt = if (replacement != null || duplicate.isPurchased || duplicate.quantity != nextQuantity ||
+                            sourceIngredientId = snapshot?.sourceIngredientId ?: sourceSet?.ingredientId ?: duplicate.sourceIngredientId,
+                            updatedAt = if (snapshot != null || replacement != null || duplicate.isPurchased || duplicate.quantity != nextQuantity ||
                                 duplicate.unit != nextUnit || duplicate.note != nextNote) now else duplicate.updatedAt,
                         ).also { if (it != duplicate) dao.update(it) }
                     }
@@ -493,7 +578,7 @@ internal class ShoppingListRepository(
         for (change in eligible) {
             val before = change.before
             if (before == null) dao.delete(change.after.id)
-            else if (before != change.after) dao.update(before)
+            else if (before != change.after) dao.update(withExistingPurchaseLink(before))
         }
 
         var catalogConflicts = 0
@@ -630,6 +715,14 @@ internal class ShoppingListRepository(
                 categoryId = categoryId,
             )
             dao.update(edited)
+            current.currentPurchaseHistoryId?.let { history.find(it) }?.let { purchase ->
+                val categoryName = if (categoryId == current.categoryId) purchase.categoryName
+                    else catalog().category(categoryId)?.label
+                history.update(edited.purchaseSnapshot(purchase.id, purchase.purchasedAt, categoryName).copy(
+                    createdAt = purchase.createdAt, updatedAt = requireNotNull(edited.updatedAt),
+                    storeId = purchase.storeId, purchasedBy = purchase.purchasedBy,
+                ))
+            }
             ItemWriteResult.Saved(edited.toItem())
         }
     }
@@ -648,8 +741,47 @@ internal class ShoppingListRepository(
 
     suspend fun setPurchased(id: String, purchased: Boolean): Boolean {
         initialize()
-        return dao.setPurchased(id, purchased, clock()) != 0
+        return database.withTransaction {
+            val row = dao.findById(id) ?: return@withTransaction false
+            if (row.isPurchased == purchased) return@withTransaction false
+            val now = clock()
+            // Ссылка обозначает только покупку текущего цикла. Обычное повторное
+            // добавление разрывает её, а снятие галочки отменяет именно эту покупку.
+            val purchaseId = if (purchased) {
+                UUID.randomUUID().toString().also {
+                    history.insert(row.purchaseSnapshot(it, now, catalog().category(row.categoryId)?.label))
+                }
+            } else {
+                row.currentPurchaseHistoryId?.let { history.delete(it) }
+                null
+            }
+            dao.update(row.copy(isPurchased = purchased, updatedAt = now, currentPurchaseHistoryId = purchaseId))
+            true
+        }
     }
+
+    suspend fun deletePurchase(id: String) = database.withTransaction {
+        dao.unlinkPurchase(id)
+        history.delete(id)
+    }
+
+    suspend fun deletePurchasePeriod(start: Long, end: Long) = database.withTransaction {
+        dao.unlinkPurchases(start, end)
+        history.deletePeriod(start, end)
+    }
+
+    private suspend fun withExistingPurchaseLink(row: ShoppingItemEntity): ShoppingItemEntity {
+        val link = row.currentPurchaseHistoryId ?: return row
+        return if (history.find(link)?.shoppingItemId == row.id) row else row.copy(currentPurchaseHistoryId = null)
+    }
+
+    private fun ShoppingItemEntity.purchaseSnapshot(purchaseId: String, time: Long, category: String?) =
+        PurchaseHistoryEntity(
+            purchaseId, id, productId, displayName, nameKey,
+            productId?.let { "product:" + it } ?: "name:" + nameKey,
+            quantity, unit, note, categoryId, category, sourceSetId, sourceSetName, sourceIngredientId,
+            time, null, null, time, time,
+        )
 
     suspend fun deleteItem(id: String): DeletedShoppingItem? = database.withTransaction {
         val current = dao.findById(id) ?: return@withTransaction null
@@ -743,7 +875,7 @@ internal class ShoppingListRepository(
         // Сохраняем позиции снимка. При коллизии освобождаем ключ, сохраняя порядок остальных строк.
         for ((sortKey, rows) in eligible.groupBy { it.sortKey }.toSortedMap()) {
             if (dao.hasSortKey(sortKey)) dao.shiftSortKeys(sortKey)
-            for (row in rows) dao.insert(row)
+            for (row in rows) dao.insert(withExistingPurchaseLink(row))
         }
         RestoreItemsResult(eligible.size, firstDuplicate)
     }

@@ -102,6 +102,7 @@ internal data class PurchaseAddition(
     val reviewedNote: NoteReview? = null,
     val voiceLabel: String? = null,
     val sourceSet: SetIngredientSource? = null,
+    val history: com.vishnya.listochek.data.local.PurchaseHistoryEntity? = null,
 )
 
 internal data class NewVoiceCorrection(

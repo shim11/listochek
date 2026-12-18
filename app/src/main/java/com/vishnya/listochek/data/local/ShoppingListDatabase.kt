@@ -13,9 +13,9 @@ import com.vishnya.listochek.data.itemNameKey
     entities = [
         ShoppingItemEntity::class, UserProduct::class, UserCategory::class,
         UserAlias::class, ProductPreference::class, VoiceCorrection::class,
-        ProductSet::class, ProductSetItem::class, ProductSetAlias::class,
+        ProductSet::class, ProductSetItem::class, ProductSetAlias::class, PurchaseHistoryEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 internal abstract class ShoppingListDatabase : RoomDatabase() {
@@ -23,14 +23,35 @@ internal abstract class ShoppingListDatabase : RoomDatabase() {
     abstract fun userCatalogDao(): UserCatalogDao
     abstract fun voiceCorrectionDao(): VoiceCorrectionDao
     abstract fun productSetDao(): ProductSetDao
+    abstract fun purchaseHistoryDao(): PurchaseHistoryDao
     internal lateinit var builtinCatalog: Lazy<BuiltinCatalog>
 
     companion object {
         fun open(context: Context, name: String = "listochek.db"): ShoppingListDatabase {
             return Room.databaseBuilder(context.applicationContext, ShoppingListDatabase::class.java, name)
-                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5)
+                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6)
                 .build()
                 .apply { builtinCatalog = lazy { BuiltinCatalog.load(context.applicationContext.assets) } }
+        }
+
+        internal val migration5To6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE shopping_items ADD COLUMN currentPurchaseHistoryId TEXT")
+                db.execSQL("CREATE INDEX index_shopping_items_currentPurchaseHistoryId ON shopping_items (currentPurchaseHistoryId)")
+                db.execSQL("""
+                    CREATE TABLE purchase_history (
+                        id TEXT NOT NULL PRIMARY KEY, shoppingItemId TEXT NOT NULL, productId TEXT,
+                        displayName TEXT NOT NULL, nameKey TEXT NOT NULL, groupKey TEXT NOT NULL,
+                        quantity TEXT, unit TEXT, note TEXT, categoryId TEXT NOT NULL, categoryName TEXT,
+                        sourceSetId TEXT, sourceSetName TEXT, sourceIngredientId TEXT,
+                        purchasedAt INTEGER NOT NULL, storeId TEXT, purchasedBy TEXT,
+                        createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX index_purchase_history_purchasedAt_id ON purchase_history (purchasedAt, id)")
+                db.execSQL("CREATE INDEX index_purchase_history_productId ON purchase_history (productId)")
+                db.execSQL("CREATE INDEX index_purchase_history_groupKey_purchasedAt_id ON purchase_history (groupKey, purchasedAt, id)")
+            }
         }
 
         internal val migration4To5 = object : Migration(4, 5) {

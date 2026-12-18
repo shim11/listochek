@@ -57,11 +57,16 @@ internal interface ShoppingItemDao {
     @Query("UPDATE shopping_items SET sortKey = :sortKey WHERE id = :id")
     suspend fun setSortKey(id: String, sortKey: Long)
 
+    @Query("UPDATE shopping_items SET currentPurchaseHistoryId = NULL WHERE currentPurchaseHistoryId = :id")
+    suspend fun unlinkPurchase(id: String)
+
     @Query("""
-        UPDATE shopping_items SET isPurchased = :purchased, updatedAt = :time
-        WHERE id = :id AND isPurchased != :purchased
+        UPDATE shopping_items SET currentPurchaseHistoryId = NULL
+        WHERE currentPurchaseHistoryId IN (
+            SELECT id FROM purchase_history WHERE purchasedAt >= :start AND purchasedAt < :end
+        )
     """)
-    suspend fun setPurchased(id: String, purchased: Boolean, time: Long): Int
+    suspend fun unlinkPurchases(start: Long, end: Long)
 
     @Query("DELETE FROM shopping_items WHERE id = :id")
     suspend fun delete(id: String)
