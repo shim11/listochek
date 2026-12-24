@@ -92,6 +92,7 @@ import com.vishnya.listochek.data.amount
 import com.vishnya.listochek.data.cleanItemName
 import com.vishnya.listochek.data.input.AdditionMode
 import com.vishnya.listochek.data.input.SpeechState
+import com.vishnya.listochek.auth.AuthProvider
 import com.vishnya.listochek.data.input.VoiceOptions
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -105,7 +106,9 @@ internal fun ShoppingListScreen(
     onMicrophone: (VoiceOptions, Boolean) -> Unit,
     onInterruptVoice: () -> Unit,
     onAppSettings: () -> Unit,
+    authProvider: () -> AuthProvider,
 ) {
+    var showFamily by rememberSaveable { mutableStateOf(false) }
     val historyOpen by viewModel.historyOpen.collectAsStateWithLifecycle()
     var showAppearance by rememberSaveable { mutableStateOf(false) }
     var showVoiceSettings by rememberSaveable { mutableStateOf(false) }
@@ -177,7 +180,7 @@ internal fun ShoppingListScreen(
     Box(Modifier.fillMaxSize()) {
         Scaffold(
             modifier = Modifier.imePadding().then(
-                if (historyOpen || showAppearance || showVoiceSettings || showProductSets) Modifier.clearAndSetSemantics {} else Modifier,
+                if (historyOpen || showFamily || showAppearance || showVoiceSettings || showProductSets) Modifier.clearAndSetSemantics {} else Modifier,
             ),
             snackbarHost = { SnackbarHost(snackbar) },
         ) { contentPadding ->
@@ -242,6 +245,15 @@ internal fun ShoppingListScreen(
                                     keyboard?.hide()
                                     onInterruptVoice()
                                     showProductSets = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.family)) },
+                                onClick = {
+                                    showMenu = false
+                                    keyboard?.hide()
+                                    onInterruptVoice()
+                                    showFamily = true
                                 },
                             )
                             DropdownMenuItem(
@@ -396,6 +408,7 @@ internal fun ShoppingListScreen(
         }
         when {
             historyOpen -> PurchaseHistoryScreen(viewModel, settings)
+            showFamily -> FamilyScreen(authProvider()) { showFamily = false }
             showAppearance -> AppearanceScreen(settings) { showAppearance = false }
             showVoiceSettings && voiceOptions != null -> VoiceSettingsScreen(
                 voiceSettings, voiceOptions, settingsScope, viewModel,

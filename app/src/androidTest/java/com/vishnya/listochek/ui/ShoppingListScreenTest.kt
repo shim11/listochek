@@ -20,6 +20,9 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.vishnya.listochek.auth.Account
+import com.vishnya.listochek.auth.AuthError
+import com.vishnya.listochek.auth.AuthProvider
 import com.vishnya.listochek.data.ItemWriteResult
 import com.vishnya.listochek.data.IngredientDraft
 import com.vishnya.listochek.data.ProductSetDraft
@@ -68,6 +71,31 @@ class ShoppingListScreenTest {
         "Название" to "editor-Name", "Кол-во" to "editor-Quantity", "Единица" to "editor-Unit",
         "Примечание" to "editor-Note", "Поиск категории" to "editor-Category", "Другое название" to "editor-Alias",
     )
+
+    @Test
+    fun familySessionPreservesLocalList(): Unit {
+        val provider = object : AuthProvider(CoroutineScope(Dispatchers.Main), null) {
+            override suspend fun requestAccount() = Account("test", "Анна", "anna@example.org", null)
+            override fun signInError(failure: Exception) = AuthError.SignIn
+            override fun endSession() = Unit
+            override suspend fun clearCredentials() = Unit
+        }
+        withList(3, purchasedCount = 1, familyProvider = provider) { repo, _ ->
+            val before = repo.observeItems().first()
+            clickVisible(description = "Действия со списком")
+            clickVisible(text = "Семья")
+            clickVisible(text = "Войти через Google")
+            bounds(text = "Анна")
+            bounds(text = "anna@example.org")
+            bounds(text = "Вы пока не в семье")
+            assertEquals(before, repo.observeItems().first())
+            clickVisible(text = "Выйти из аккаунта")
+            bounds(text = "Войти через Google")
+            systemBack()
+            bounds(text = "Добавить товар")
+            assertEquals(before, repo.observeItems().first())
+        }
+    }
 
     @Test
     fun shoppingModePreservesOrderAndUpdatesProgress(): Unit = withList(2) { repo, items ->
@@ -1812,6 +1840,7 @@ class ShoppingListScreenTest {
         databaseName: String? = null,
         purchasedCount: Int = 0,
         voiceSource: SpeechSource? = null,
+        familyProvider: AuthProvider? = null,
         test: suspend (ShoppingListRepository, List<ShoppingItem>) -> T,
     ): T = runBlocking {
         val name = databaseName ?: "test-ui-${UUID.randomUUID()}.db"
@@ -1833,7 +1862,10 @@ class ShoppingListScreenTest {
             ) as MainActivity
             activity = launched
             instrumentation.runOnMainSync {
-                launched.setContent { launched.ListochekContent(model) }
+                launched.setContent {
+                    if (familyProvider == null) launched.ListochekContent(model)
+                    else launched.ListochekContent(model) { familyProvider }
+                }
             }
             ui.waitForIdle(250, 4_000)
             bounds(text = when {

@@ -36,12 +36,16 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.vishnya.listochek.ListochekApplication
+import com.vishnya.listochek.auth.AuthProvider
+import com.vishnya.listochek.auth.FirebaseAuthProvider
 import com.vishnya.listochek.data.input.SpeechProblem
 import com.vishnya.listochek.data.input.SpeechSession
 import com.vishnya.listochek.data.input.SpeechSource
 import com.vishnya.listochek.data.input.VoiceOptions
 
 class MainActivity : ComponentActivity() {
+    private val authProvider by lazy { FirebaseAuthProvider(this) }
+
     private val viewModel: ShoppingListViewModel by viewModels {
         viewModelFactory {
             initializer {
@@ -139,7 +143,10 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    internal fun ListochekContent(model: ShoppingListViewModel) {
+    internal fun ListochekContent(
+        model: ShoppingListViewModel,
+        provider: () -> AuthProvider = { authProvider },
+    ) {
         val settings = remember { AppearanceSettings(applicationContext) }
         val voiceSettings = remember { VoiceSettings(applicationContext) }
         val voiceOptions by voiceSettings.values.collectAsStateWithLifecycle(initialValue = null)
@@ -169,6 +176,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = palette.scheme) {
                 ShoppingListScreen(
                     model, settings, voiceSettings, voiceOptions, speech,
+                    authProvider = provider,
                     onMicrophone = ::microphone, onInterruptVoice = ::interruptVoice, onAppSettings = ::openAppSettings,
                 )
             }
