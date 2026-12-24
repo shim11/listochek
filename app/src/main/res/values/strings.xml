@@ -9,6 +9,11 @@
     <string name="palette_lavender">Лавандовая</string>
     <string name="palette_graphite">Графитовая</string>
     <string name="palette_dark">Тёмная</string>
+    <string name="mode_home">Дома</string>
+    <string name="mode_shopping">Покупки</string>
+    <string name="shopping_progress">Куплено %1$d из %2$d</string>
+    <string name="keep_screen_on">Не выключать экран во время покупок</string>
+    <string name="history_from_start">С начала истории</string>
     <string name="appearance">Оформление</string>
     <string name="list_size">Размер текста списка</string>
     <string name="size_normal">Обычный</string>
@@ -264,7 +269,7 @@
     <string name="history_repeat_question">Какую покупку повторить?</string>
     <string name="history_amount_unspecified">Количество не указано</string>
     <string name="history_period_title">Очистить историю за период</string>
-    <string name="history_period_week">7 дней</string>
+    <string name="history_period_week">Неделя</string>
     <string name="history_period_month">Месяц</string>
     <string name="history_period_year">Год</string>
     <string name="history_period_inclusive">Включая обе даты</string>

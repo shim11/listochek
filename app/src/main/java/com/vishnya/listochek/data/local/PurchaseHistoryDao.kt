@@ -55,6 +55,9 @@ internal interface PurchaseHistoryDao {
     @Query("SELECT COUNT(*) FROM purchase_history")
     fun observeCount(): Flow<Int>
 
+    @Query("SELECT MIN(purchasedAt) FROM purchase_history")
+    fun observeEarliestPurchase(): Flow<Long?>
+
     @Query("DELETE FROM purchase_history WHERE id = :id")
     suspend fun delete(id: String): Int
 

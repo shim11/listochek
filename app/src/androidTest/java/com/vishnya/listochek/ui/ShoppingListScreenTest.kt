@@ -70,6 +70,44 @@ class ShoppingListScreenTest {
     )
 
     @Test
+    fun shoppingModePreservesOrderAndUpdatesProgress(): Unit = withList(2) { repo, items ->
+        val settings = AppearanceSettings(context)
+        val before = settings.values.first()
+        try {
+            settings.selectShoppingMode(false)
+            assertTrue(repo.moveItem(items.last().id, items.first().id))
+            val manual = repo.observeItems().first()
+            bounds(description = handleOf(manual.first()))
+            clickVisible(text = "Покупки")
+            bounds(text = "Куплено 0 из 2")
+            bounds(text = "Другое")
+            bounds(description = "Редактировать: ${manual.first().displayName}")
+            assertFalse(exists(description = handleOf(manual.first())))
+            assertEquals(manual, repo.observeItems().first())
+            clickVisible(text = manual.first().displayName)
+            bounds(text = "Куплено 1 из 2")
+            clickVisible(text = manual.last().displayName)
+            bounds(text = "Куплено 2 из 2")
+            bounds(text = "Все товары куплены.")
+            assertFalse(exists(text = "Другое"))
+            clickVisible(text = "Купленные (2)")
+            clickVisible(text = manual.first().displayName)
+            bounds(text = "Куплено 1 из 2")
+            clickVisible(description = "Очистить купленные позиции")
+            bounds(text = "Куплено 0 из 1")
+            clickVisible(text = "Отменить")
+            bounds(text = "Куплено 1 из 2")
+            val after = repo.observeItems().first()
+            clickVisible(text = "Дома")
+            bounds(description = handleOf(manual.first()))
+            assertFalse(exists(text = "Куплено 1 из 2"))
+            assertEquals(after, repo.observeItems().first())
+        } finally {
+            settings.selectShoppingMode(before.shopping)
+        }
+    }
+
+    @Test
     fun historySelectionSurvivesSearchAndModeChangeAndSupportsUndo(): Unit = withList(2, purchasedCount = 1) { repo, rows ->
         val settings = AppearanceSettings(context)
         val before = settings.historyByProduct.first()
@@ -232,8 +270,9 @@ class ShoppingListScreenTest {
         clickVisible(text = "История покупок")
         clickVisible(description = "Действия со списком")
         clickVisible(text = "Очистить за период")
-        clickVisible(text = "7 дней")
-        bounds(text = "7 дней")
+        clickVisible(text = "Неделя")
+        bounds(text = "Неделя")
+        clickVisible(text = "С начала истории")
         clickVisible(text = "Удалить")
         bounds(text = "Записей к удалению: 1.")
         systemBack()

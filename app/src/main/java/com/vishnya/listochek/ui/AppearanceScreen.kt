@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -67,6 +68,17 @@ internal fun AppearanceScreen(settings: AppearanceSettings, close: () -> Unit) {
                                 label = { Text(stringResource(size.label)) },
                                 leadingIcon = if (current.size == size) ({ ShoppingListIcon(ListIcon.Check) }) else null)
                         }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                            value = current.keepScreenOn, role = Role.Switch,
+                            onValueChange = { save { settings.setKeepScreenOn(it) } },
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(stringResource(R.string.keep_screen_on), Modifier.weight(1f))
+                        Switch(checked = current.keepScreenOn, onCheckedChange = null)
                     }
                     Text(stringResource(R.string.preview), style = MaterialTheme.typography.titleMedium)
                     Text(stringResource(R.string.preview_help), style = MaterialTheme.typography.bodySmall,

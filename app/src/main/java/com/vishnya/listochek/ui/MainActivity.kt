@@ -11,6 +11,8 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
@@ -151,6 +153,12 @@ class MainActivity : ComponentActivity() {
         SideEffect { voiceTarget = model }
         val current by settings.values.collectAsStateWithLifecycle(initialValue = null)
         val appearance = current ?: return
+        if (appearance.shopping && appearance.keepScreenOn) {
+            LifecycleResumeEffect(Unit) {
+                window.addFlags(FLAG_KEEP_SCREEN_ON)
+                onPauseOrDispose { window.clearFlags(FLAG_KEEP_SCREEN_ON) }
+            }
+        }
         val palette = appearance.palette
         LaunchedEffect(palette) {
             val color = palette.scheme.background.toArgb()

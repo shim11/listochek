@@ -8,6 +8,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.sp
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -77,22 +80,32 @@ internal enum class ListSize(val key: String, val label: Int, main: Int, extra: 
     val detail = extra.sp
 }
 
-internal data class Appearance(val palette: Palette = Palette.Paper, val size: ListSize = ListSize.Normal)
+internal data class Appearance(
+    val palette: Palette = Palette.Paper,
+    val size: ListSize = ListSize.Normal,
+    val shopping: Boolean = false,
+    val keepScreenOn: Boolean = true,
+)
 internal val LocalAppearance = staticCompositionLocalOf { Appearance() }
 
 private val Context.store by preferencesDataStore("appearance")
 private val paletteKey = stringPreferencesKey("palette")
 private val sizeKey = stringPreferencesKey("list_size")
+private val shoppingKey = booleanPreferencesKey("shopping_mode")
+private val keepScreenOnKey = booleanPreferencesKey("keep_screen_on")
 private val historyModeKey = stringPreferencesKey("history_mode")
 
-internal class AppearanceSettings(context: Context) {
-    private val store = context.applicationContext.store
+internal class AppearanceSettings(private val store: DataStore<Preferences>) {
+    constructor(context: Context) : this(context.applicationContext.store)
+
     val values = store.data.catch { error ->
         if (error is IOException) emit(emptyPreferences()) else throw error
     }.map { prefs ->
         Appearance(
             Palette.entries.find { it.key == prefs[paletteKey] } ?: Palette.Paper,
             ListSize.entries.find { it.key == prefs[sizeKey] } ?: ListSize.Normal,
+            shopping = prefs[shoppingKey] ?: false,
+            keepScreenOn = prefs[keepScreenOnKey] ?: true,
         )
     }
 
@@ -103,6 +116,9 @@ internal class AppearanceSettings(context: Context) {
     suspend fun selectHistoryMode(byProduct: Boolean) {
         store.edit { it[historyModeKey] = if (byProduct) "product" else "date" }
     }
+
+    suspend fun selectShoppingMode(shopping: Boolean) { store.edit { it[shoppingKey] = shopping } }
+    suspend fun setKeepScreenOn(enabled: Boolean) { store.edit { it[keepScreenOnKey] = enabled } }
 
     suspend fun select(palette: Palette) { store.edit { it[paletteKey] = palette.key } }
     suspend fun select(size: ListSize) { store.edit { it[sizeKey] = size.key } }

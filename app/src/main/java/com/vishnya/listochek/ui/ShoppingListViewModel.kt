@@ -105,6 +105,7 @@ internal class ShoppingListViewModel(
     fun historyGroups(query: String, sort: Int, count: Int, offset: Int) = repository.historyGroups(itemNameKey(query), sort, count, offset)
     fun historyPurchases(group: String, count: Int, offset: Int) = repository.history.purchases(group, count, offset)
     fun historyTotal() = repository.history.observeCount()
+    fun earliestPurchase() = repository.history.observeEarliestPurchase()
 
     suspend fun historyCount(start: Long, end: Long) = repository.history.count(start, end)
     suspend fun deleteHistoryPurchase(id: String) = repository.deletePurchase(id)

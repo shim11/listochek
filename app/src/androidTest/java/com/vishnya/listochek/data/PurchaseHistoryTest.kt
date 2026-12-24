@@ -112,18 +112,22 @@ class PurchaseHistoryTest {
         val end = com.vishnya.listochek.ui.pickerDayStart(day, nextDay = true, zone = zone)
         var now = start - 1
         val repo = ShoppingListRepository(db, clock = { now })
+        assertNull(repo.history.observeEarliestPurchase().first())
         val dates = listOf(start - 1, start, end - 1, end)
         dates.forEachIndexed { index, time ->
             val item = (repo.addItem("Проверка периода $index") as ItemWriteResult.Saved).item
             now = time
             repo.setPurchased(item.id, true)
         }
+        assertEquals(start - 1, repo.history.observeEarliestPurchase().first())
         assertEquals(0, repo.history.count(start + 1, end - 1))
         assertEquals(2, repo.history.count(start, end))
         assertEquals(2, repo.deletePurchasePeriod(start, end))
         val remaining = repo.history.dates("", emptyList(), 40, 0).first()
         assertEquals(listOf(end, start - 1), remaining.map { it.purchasedAt })
         assertEquals(4, repo.observeItems().first().count { it.isPurchased })
+        repo.deletePurchasePeriod(Long.MIN_VALUE, start)
+        assertEquals(end, repo.history.observeEarliestPurchase().first())
     }
 
     @Test fun deletedCatalogProductCanBeRepeatedFromIndependentSnapshot() = inDatabase { db, _ ->

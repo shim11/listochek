@@ -42,6 +42,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -63,7 +65,7 @@ internal fun ShoppingItems(
     onPurchasedSectionClick: () -> Unit,
     onClearPurchased: () -> Unit,
     clearPurchasedEnabled: Boolean,
-    showDragHandles: Boolean,
+    departments: List<ShoppingDepartment>,
     pendingMove: ShoppingItemMove?,
     reveal: ShoppingItemReveal?,
     onRevealShown: (ShoppingItemReveal) -> Unit,
@@ -72,15 +74,25 @@ internal fun ShoppingItems(
     onEdit: (ShoppingItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val showDragHandles = !LocalAppearance.current.shopping
     val listState = rememberLazyListState()
+    var previousMode by remember { mutableStateOf(showDragHandles) }
+    LaunchedEffect(showDragHandles) {
+        if (previousMode != showDragHandles) {
+            listState.scrollToItem(0)
+            previousMode = showDragHandles
+        }
+    }
     var drag by remember { mutableStateOf<ShoppingItemDrag?>(null) }
     var highlight by remember { mutableStateOf<ShoppingItemReveal?>(null) }
     val pending = pendingMove?.takeIf { move ->
-        active.any { it.id == move.id && it.sortKey == move.originalSortKey }
+        showDragHandles && active.any { it.id == move.id && it.sortKey == move.originalSortKey }
     }
     val movingId = drag?.id ?: pending?.id
     val targetId = drag?.targetId ?: pending?.targetId
-    val ordered = remember(active, movingId, targetId) { active.moveTo(movingId, targetId) }
+    val ordered = remember(active, movingId, targetId, showDragHandles) {
+        if (showDragHandles) active.moveTo(movingId, targetId) else active
+    }
     val currentActive by rememberUpdatedState(active)
     val currentMove by rememberUpdatedState(onMove)
     val allowDrag by rememberUpdatedState(showDragHandles && pendingMove == null)
@@ -95,7 +107,9 @@ internal fun ShoppingItems(
     val revealed = reveal?.let { firstId == it.id && ordered.take(it.rows.size) == it.rows } == true
     LaunchedEffect(reveal, revealed) {
         if (reveal == null || !revealed) return@LaunchedEffect
-        listState.scrollToItem(0)
+        val departmentIndex = departments.indexOfFirst { group -> group.items.any { it.id == reveal.id } }
+        val offset = departments.take(departmentIndex.coerceAtLeast(0)).sumOf { it.items.size + 1 }
+        listState.scrollToItem(offset)
         highlight = reveal.takeIf { it.highlightIds.isNotEmpty() }
         onRevealShown(reveal)
     }
@@ -202,12 +216,30 @@ internal fun ShoppingItems(
                     )
                 }
             }
-            itemsIndexed(ordered, key = { _, item -> item.id }) { index, item ->
+            departments.forEach { group ->
+                item(key = "department:${group.id}") {
+                    Text(
+                        group.label,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp).semantics { heading() },
+                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = LocalAppearance.current.size.detail,
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+                items(group.items, key = { it.id }) { item ->
+                    ShoppingItemRow(
+                        item, onToggle, onEdit, showPencil = true,
+                        modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
+                            .highlighted(item, highlight),
+                    )
+                }
+            }
+            if (showDragHandles) itemsIndexed(ordered, key = { _, item -> item.id }) { index, item ->
                 val current = drag
                 if (current?.id == item.id) {
                     Spacer(Modifier.fillMaxWidth().height(with(density) { current.height.toDp() }))
                 } else {
-                    val actions = if (showDragHandles && pendingMove == null && current == null) {
+                    val actions = if (pendingMove == null && current == null) {
                         buildList {
                             ordered.getOrNull(index - 1)?.let { neighbor ->
                                 add(CustomAccessibilityAction(up) {
@@ -227,11 +259,9 @@ internal fun ShoppingItems(
                     }
                     ShoppingItemRow(
                         item, onToggle, onEdit,
-                        modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null).then(
-                            if (highlight?.highlightIds?.contains(item.id) == true) Modifier.background(MaterialTheme.colorScheme.tertiaryContainer)
-                            else Modifier,
-                        ),
-                        showDragHandle = showDragHandles,
+                        modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
+                            .highlighted(item, highlight),
+                        showDragHandle = true,
                         moveActions = actions,
                     )
                 }
@@ -256,7 +286,9 @@ internal fun ShoppingItems(
                     }
                 }
                 if (showPurchased) {
-                    items(purchased, key = { it.id }) { item -> ShoppingItemRow(item, onToggle, onEdit) }
+                    items(purchased, key = { it.id }) { item ->
+                        ShoppingItemRow(item, onToggle, onEdit, showPencil = !showDragHandles)
+                    }
                 }
             }
         }
@@ -274,6 +306,11 @@ internal fun ShoppingItems(
         }
     }
 }
+
+@Composable
+private fun Modifier.highlighted(item: ShoppingItem, reveal: ShoppingItemReveal?): Modifier =
+    if (reveal?.highlightIds?.contains(item.id) == true) background(MaterialTheme.colorScheme.tertiaryContainer)
+    else this
 
 private data class ShoppingItemDrag(
     val id: String,

@@ -21,6 +21,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import java.io.IOException
+import kotlinx.coroutines.launch
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -131,6 +137,11 @@ internal fun ShoppingListScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val inputFocus = remember { FocusRequester() }
     val settingsScope = rememberCoroutineScope()
+    val shopping = LocalAppearance.current.shopping
+    val otherLabel = stringResource(R.string.other_category)
+    val departments = remember(shopping, active, catalog, otherLabel) {
+        if (shopping) shoppingDepartments(active, otherLabel) { catalog?.category(it)?.label } else emptyList()
+    }
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var restoreTextKeyboard by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(preview != null) {
@@ -180,11 +191,26 @@ internal fun ShoppingListScreen(
                     modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = stringResource(R.string.app_name),
-                        style = MaterialTheme.typography.headlineSmall,
-                        modifier = Modifier.weight(1f),
-                    )
+                    SingleChoiceSegmentedButtonRow(Modifier.weight(1f).padding(end = 4.dp)) {
+                        listOf(R.string.mode_home, R.string.mode_shopping).forEachIndexed { index, label ->
+                            val selected = shopping == (index == 1)
+                            SegmentedButton(
+                                selected = selected,
+                                onClick = {
+                                    if (!selected) settingsScope.launch {
+                                        try {
+                                            settings.selectShoppingMode(index == 1)
+                                        } catch (_: IOException) {
+                                            snackbar.showSnackbar(resources.getString(R.string.save_error))
+                                        }
+                                    }
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(index, 2),
+                                icon = {},
+                                label = { Text(stringResource(label)) },
+                            )
+                        }
+                    }
                     val newSheetLabel = stringResource(R.string.new_sheet)
                     TooltipBox(
                         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
@@ -328,6 +354,24 @@ internal fun ShoppingListScreen(
                         maxRows = 2,
                     )
                 }
+                if (shopping) {
+                    shoppingProgress(active.size, purchased.size)?.let { progress ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                stringResource(R.string.shopping_progress, progress.bought, progress.total),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            LinearProgressIndicator(
+                                progress = { progress.fraction },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
                 ShoppingItems(
                     active = active,
                     purchased = purchased,
@@ -336,7 +380,7 @@ internal fun ShoppingListScreen(
                     onPurchasedSectionClick = { showPurchased = !showPurchased },
                     onClearPurchased = viewModel::clearPurchased,
                     clearPurchasedEnabled = !listActionBusy,
-                    showDragHandles = true,
+                    departments = departments,
                     pendingMove = pendingMove,
                     reveal = reveal,
                     onRevealShown = viewModel::finishReveal,
@@ -417,6 +461,7 @@ internal fun ShoppingItemRow(
     modifier: Modifier = Modifier,
     showDragHandle: Boolean = false,
     preview: Boolean = false,
+    showPencil: Boolean = showDragHandle,
     moveActions: List<CustomAccessibilityAction> = emptyList(),
 ) {
     val toggleLabel = stringResource(
@@ -425,12 +470,17 @@ internal fun ShoppingItemRow(
     val editLabel = stringResource(R.string.edit_item)
     val size = LocalAppearance.current.size
     val stacked = showDragHandle && with(LocalDensity.current) { size.title.toDp() > 28.dp }
+    val actionWidth = when {
+        !showPencil || stacked -> 0.dp
+        showDragHandle -> DragHandleSize * 2
+        else -> DragHandleSize
+    }
     Column(modifier) {
         Box(Modifier.fillMaxWidth().heightIn(min = DragHandleSize)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(end = if (showDragHandle && !stacked) DragHandleSize * 2 else 0.dp)
+                    .padding(end = actionWidth)
                     .heightIn(min = 56.dp)
                     .semantics {
                         toggleableState = if (item.isPurchased) ToggleableState.On else ToggleableState.Off
@@ -453,11 +503,10 @@ internal fun ShoppingItemRow(
                     ),
                 )
             }
-            if (showDragHandle) {
-                val description = stringResource(R.string.drag_item, item.displayName)
+            if (showPencil) {
                 // Действия доступны с первой строки даже у названия высотой в несколько экранов.
                 val action = Modifier.align(Alignment.TopEnd).padding(top = HandleInset)
-                val pencil = action.padding(end = DragHandleSize).size(DragHandleSize)
+                val pencil = action.padding(end = if (showDragHandle) DragHandleSize else 0.dp).size(DragHandleSize)
                 if (preview) {
                     Box(pencil,
                         contentAlignment = Alignment.Center) { ShoppingListIcon(ListIcon.Edit) }
@@ -467,11 +516,15 @@ internal fun ShoppingItemRow(
                 ) {
                     ShoppingListIcon(ListIcon.Edit, stringResource(R.string.edit_named_item, item.displayName))
                 }
+            }
+            if (showDragHandle) {
+                val description = stringResource(R.string.drag_item, item.displayName)
                 Box(
-                    modifier = action.size(DragHandleSize).semantics {
-                        contentDescription = description
-                        customActions = moveActions
-                    },
+                    modifier = Modifier.align(Alignment.TopEnd).padding(top = HandleInset)
+                        .size(DragHandleSize).semantics {
+                            contentDescription = description
+                            customActions = moveActions
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     ShoppingListIcon(ListIcon.Drag)

@@ -5,8 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.res.pluralStringResource
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -249,8 +249,11 @@ internal fun PurchaseHistoryScreen(model: ShoppingListViewModel, settings: Appea
                                                 )
                                             }
                                         }
-                                        Text(if (open) "▾" else "▸", Modifier.padding(horizontal = 6.dp)
-                                            .semantics { contentDescription = toggleLabel })
+                                        Icon(
+                                            painterResource(R.drawable.ic_expand_more), toggleLabel,
+                                            Modifier.padding(horizontal = 6.dp).size(24.dp)
+                                                .rotate(if (open) 180f else 0f),
+                                        )
                                     }
                                     if (!open) HistorySelect(row.id in selected, ready) { toggle(row.id) }
                                 }
@@ -287,8 +290,9 @@ internal fun PurchaseHistoryScreen(model: ShoppingListViewModel, settings: Appea
     }
 
     if (periodOpen && confirm == null && localError == 0) {
+        val earliest by remember(model) { model.earliestPurchase() }.collectAsStateWithLifecycle(initialValue = null)
         HistoryPeriodDialog(
-            today, HistoryPeriod(periodStart, periodEnd), preset, ready,
+            today, earliest?.let { pickerToday(now = it) }, HistoryPeriod(periodStart, periodEnd), preset, ready,
             onChange = { updated, choice ->
                 periodStart = updated.start
                 periodEnd = updated.end

@@ -15,6 +15,21 @@ class HistoryPeriodTest {
         assertEquals(HistoryPeriod(day(2023, 2, 28), today), HistoryPeriodPreset.Year.endingAt(today))
     }
 
+    @Test fun presetsKeepSelectedStartAndClampCalendarEnds() {
+        val today = day(2025, 3, 1)
+        val start = day(2024, 2, 29)
+        assertEquals(HistoryPeriod(start, day(2024, 3, 6)), HistoryPeriodPreset.Week.fromStart(start, today))
+        assertEquals(HistoryPeriod(start, day(2024, 3, 29)), HistoryPeriodPreset.Month.fromStart(start, today))
+        assertEquals(HistoryPeriod(start, day(2025, 2, 28)), HistoryPeriodPreset.Year.fromStart(start, today))
+        val january = day(2025, 1, 31)
+        assertEquals(HistoryPeriod(january, day(2025, 2, 28)), HistoryPeriodPreset.Month.fromStart(january, today))
+        for (preset in HistoryPeriodPreset.entries) {
+            assertEquals(HistoryPeriod(today, today), preset.fromStart(today, today))
+            val yesterday = day(2025, 2, 28)
+            assertEquals(HistoryPeriod(yesterday, today), preset.fromStart(yesterday, today))
+        }
+    }
+
     @Test fun manualStartClampsMonthEndsAndToday() {
         val today = day(2025, 1, 10)
         val period = HistoryPeriodPreset.Month.endingAt(today)

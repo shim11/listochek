@@ -48,8 +48,7 @@ internal fun pickerDayStart(day: Long, nextDay: Boolean = false, zone: TimeZone 
 internal data class HistoryPeriod(val start: Long, val end: Long) {
     val days: Int get() = dayNumber(end) - dayNumber(start) + 1
 
-    fun startingAt(day: Long, today: Long) =
-        HistoryPeriod(day, shiftPickerDay(day, Calendar.MONTH, 1).coerceAtMost(today))
+    fun startingAt(day: Long, today: Long) = HistoryPeriodPreset.Month.fromStart(day, today)
 
     private fun dayNumber(day: Long): Int = pickerCalendar(day).run {
         val previousYears = get(Calendar.YEAR) - 1
@@ -62,6 +61,9 @@ internal enum class HistoryPeriodPreset(val label: Int, private val field: Int, 
     Week(R.string.history_period_week, Calendar.DAY_OF_MONTH, -6),
     Month(R.string.history_period_month, Calendar.MONTH, -1),
     Year(R.string.history_period_year, Calendar.YEAR, -1);
+
+    fun fromStart(start: Long, today: Long) =
+        HistoryPeriod(start, shiftPickerDay(start, field, -offset).coerceAtMost(today))
 
     fun endingAt(today: Long) = HistoryPeriod(shiftPickerDay(today, field, offset), today)
 }
@@ -80,7 +82,7 @@ internal fun compactHistoryDate(time: Long, pickerDate: Boolean = false): String
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun HistoryPeriodDialog(
-    today: Long, period: HistoryPeriod, preset: HistoryPeriodPreset?, enabled: Boolean,
+    today: Long, earliest: Long?, period: HistoryPeriod, preset: HistoryPeriodPreset?, enabled: Boolean,
     onChange: (HistoryPeriod, HistoryPeriodPreset?) -> Unit, close: () -> Unit, submit: () -> Unit,
 ) {
     var editingStart by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -91,10 +93,17 @@ internal fun HistoryPeriodDialog(
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     HistoryPeriodPreset.entries.forEach { option ->
-                        FilterChip(preset == option, { onChange(option.endingAt(today), option) },
+                        FilterChip(preset == option, { onChange(option.fromStart(period.start, today), option) },
                             { Text(stringResource(option.label)) }, enabled = enabled)
                     }
                 }
+                OutlinedButton(
+                    onClick = {
+                        earliest?.let { onChange(HistoryPeriod(it, today), null) }
+                    },
+                    enabled = enabled && earliest != null && earliest <= today,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(stringResource(R.string.history_from_start)) }
                 OutlinedButton(onClick = { editingStart = true }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
                     DateField(R.string.history_start, period.start)
                 }
