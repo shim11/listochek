@@ -107,6 +107,7 @@ internal fun ShoppingListScreen(
     onInterruptVoice: () -> Unit,
     onAppSettings: () -> Unit,
     authProvider: () -> AuthProvider,
+    families: () -> com.vishnya.listochek.family.FamilyRepository,
 ) {
     var showFamily by rememberSaveable { mutableStateOf(false) }
     val historyOpen by viewModel.historyOpen.collectAsStateWithLifecycle()
@@ -414,7 +415,7 @@ internal fun ShoppingListScreen(
         }
         when {
             historyOpen -> PurchaseHistoryScreen(viewModel, settings)
-            showFamily -> FamilyScreen(authProvider()) { showFamily = false }
+            showFamily -> FamilyScreen(authProvider(), families()) { showFamily = false }
             showAppearance -> AppearanceScreen(settings) { showAppearance = false }
             showVoiceSettings && voiceOptions != null -> VoiceSettingsScreen(
                 voiceSettings, voiceOptions, settingsScope, viewModel,

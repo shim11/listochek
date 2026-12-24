@@ -8,3 +8,8 @@
 *.jks
 *.keystore
 google-services.json
+/.emulators/
+/functions/lib/
+/functions/node_modules/
+*-debug.log
+.firebase/

@@ -45,6 +45,7 @@ import com.vishnya.listochek.data.input.VoiceOptions
 
 class MainActivity : ComponentActivity() {
     private val authProvider by lazy { FirebaseAuthProvider(this) }
+    private val families by lazy { com.vishnya.listochek.family.FirebaseFamilyRepository(applicationContext) }
 
     private val viewModel: ShoppingListViewModel by viewModels {
         viewModelFactory {
@@ -177,6 +178,7 @@ class MainActivity : ComponentActivity() {
                 ShoppingListScreen(
                     model, settings, voiceSettings, voiceOptions, speech,
                     authProvider = provider,
+                    families = { families },
                     onMicrophone = ::microphone, onInterruptVoice = ::interruptVoice, onAppSettings = ::openAppSettings,
                 )
             }

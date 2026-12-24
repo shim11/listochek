@@ -12,6 +12,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,6 +37,8 @@ import com.vishnya.listochek.auth.Account
 import com.vishnya.listochek.auth.AuthError
 import com.vishnya.listochek.auth.AuthProvider
 import com.vishnya.listochek.auth.AuthState
+import com.vishnya.listochek.family.*
+import kotlinx.coroutines.launch
 import java.io.IOException
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
@@ -38,7 +46,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun FamilyScreen(provider: AuthProvider, close: () -> Unit) {
+internal fun FamilyScreen(provider: AuthProvider, repository: FamilyRepository, close: () -> Unit) {
     BackHandler(onBack = close)
     val state by provider.state.collectAsStateWithLifecycle()
     Surface(Modifier.fillMaxSize()) {
@@ -54,9 +62,9 @@ internal fun FamilyScreen(provider: AuthProvider, close: () -> Unit) {
                 val session = state
                 if (session is AuthState.SignedIn) {
                     AccountSummary(session.account)
-                    Text(stringResource(R.string.family_no_membership), style = MaterialTheme.typography.titleMedium)
-                    Text(stringResource(R.string.family_storage))
-                    OutlinedButton(onClick = provider::signOut) { Text(stringResource(R.string.family_sign_out)) }
+                    key(session.account.uid) {
+                        Membership(session.account.uid, repository, provider::signOut)
+                    }
                 } else {
                     Text(stringResource(R.string.family_intro))
                     val busy = session == AuthState.SigningIn || session == AuthState.SigningOut
@@ -70,6 +78,148 @@ internal fun FamilyScreen(provider: AuthProvider, close: () -> Unit) {
             }
         }
     }
+}
+
+@Composable
+private fun Membership(uid: String, repository: FamilyRepository, signOut: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var result by remember { mutableStateOf(FamilyResult(FamilyState.Loading)) }
+    var dialog by remember { mutableStateOf<FamilyAction?>(null) }
+    fun submit(action: FamilyAction) {
+        val previous = result.state
+        if (previous == FamilyState.Loading) return
+        dialog = null
+        result = FamilyResult(FamilyState.Loading)
+        scope.launch {
+            result = repository.execute(uid, action, (previous as? FamilyState.Active)?.family)
+        }
+    }
+    LaunchedEffect(uid) { result = repository.execute(uid, FamilyAction.Get, null) }
+    if (result.stale) Text(stringResource(R.string.family_changed))
+    when (val state = result.state) {
+        FamilyState.Loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+        is FamilyState.Empty -> {
+            Text(stringResource(R.string.family_no_membership), style = MaterialTheme.typography.titleMedium)
+            Button(onClick = { submit(FamilyAction.Create(state.epoch)) }) {
+                Text(stringResource(R.string.family_create))
+            }
+        }
+        is FamilyState.Active -> {
+            Roster(state.family) { dialog = it }
+            dialog?.let { FamilyDialog(it, state.family, { dialog = null }, ::submit) }
+        }
+        is FamilyState.Offline -> {
+            Text(stringResource(R.string.family_offline))
+            state.cached?.let {
+                Text(stringResource(R.string.family_cached), style = MaterialTheme.typography.titleMedium)
+                Roster(it, null)
+            }
+        }
+        is FamilyState.Error -> Text(
+            stringResource(if (state.limited) R.string.family_limited else R.string.family_error),
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    if (result.state != FamilyState.Loading) {
+        TextButton(onClick = { submit(FamilyAction.Get) }) { Text(stringResource(R.string.family_refresh)) }
+    }
+    Text(stringResource(R.string.family_storage), style = MaterialTheme.typography.bodyMedium)
+    OutlinedButton(onClick = signOut, enabled = result.state != FamilyState.Loading) {
+        Text(stringResource(R.string.family_sign_out))
+    }
+}
+
+@Composable
+private fun Roster(family: Family, edit: ((FamilyAction) -> Unit)?) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(family.name, style = MaterialTheme.typography.titleLarge)
+        Text(stringResource(R.string.family_count, family.members.size))
+        if (edit != null && family.me.owner) {
+            TextButton(onClick = { edit(FamilyAction.Rename(family.name)) }) {
+                Text(stringResource(R.string.family_rename))
+            }
+        }
+        for (member in family.members.sortedByDescending { it.owner }) {
+            HorizontalDivider()
+            val self = member == family.me
+            Text(member.name, style = MaterialTheme.typography.titleMedium)
+            if (member.owner) Text(stringResource(R.string.family_owner), color = MaterialTheme.colorScheme.primary)
+            if (self) Text(stringResource(R.string.family_you))
+            if (edit == null) continue
+            if (self) {
+                TextButton(onClick = { edit(FamilyAction.Profile(member.name)) }) {
+                    Text(stringResource(R.string.family_profile))
+                }
+            } else if (family.me.owner) {
+                TextButton(onClick = { edit(FamilyAction.Transfer(member)) }) {
+                    Text(stringResource(R.string.family_transfer))
+                }
+                TextButton(onClick = { edit(FamilyAction.Remove(member)) }) {
+                    Text(stringResource(R.string.family_remove))
+                }
+            }
+        }
+        if (edit != null && family.me.owner) {
+            TextButton(onClick = { edit(FamilyAction.Delete) }) {
+                Text(stringResource(R.string.family_delete), color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FamilyDialog(action: FamilyAction, family: Family, dismiss: () -> Unit, submit: (FamilyAction) -> Unit) {
+    val title = when (action) {
+        is FamilyAction.Rename -> stringResource(R.string.family_rename)
+        is FamilyAction.Profile -> stringResource(R.string.family_profile)
+        is FamilyAction.Remove -> stringResource(R.string.family_remove_title, action.target.name)
+        is FamilyAction.Transfer -> stringResource(R.string.family_transfer_title, action.target.name)
+        FamilyAction.Delete -> stringResource(R.string.family_delete_title, family.name)
+        else -> return
+    }
+    val initial = when (action) {
+        is FamilyAction.Rename -> action.name
+        is FamilyAction.Profile -> action.name
+        else -> null
+    }
+    var name by remember(action) { mutableStateOf(initial.orEmpty()) }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(title) },
+        text = {
+            if (initial != null) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    isError = name.length > 60,
+                    supportingText = { Text(stringResource(R.string.family_name_limit)) },
+                )
+            } else if (action == FamilyAction.Delete) {
+                Text(stringResource(R.string.family_delete_message))
+            }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) } },
+        confirmButton = {
+            TextButton(
+                enabled = initial == null || (name.isNotBlank() && name.length <= 60),
+                onClick = {
+                    submit(when (action) {
+                        is FamilyAction.Rename -> FamilyAction.Rename(name.trim())
+                        is FamilyAction.Profile -> FamilyAction.Profile(name.trim())
+                        else -> action
+                    })
+                },
+            ) {
+                Text(stringResource(when (action) {
+                    is FamilyAction.Transfer -> R.string.family_transfer
+                    is FamilyAction.Remove -> R.string.family_remove
+                    FamilyAction.Delete -> R.string.delete_confirm
+                    else -> R.string.save_item
+                }))
+            }
+        },
+    )
 }
 
 private fun AuthError.message() = when (this) {
