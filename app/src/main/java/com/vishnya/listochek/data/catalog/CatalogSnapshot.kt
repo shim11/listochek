@@ -89,7 +89,7 @@ internal class CatalogSnapshot(
     fun inputOwners(name: String): List<String> {
         val key = itemNameKey(name)
         val owned = usersByName[key]?.id ?: aliasesByName[key]?.productId
-        return if (owned == null) search.owners(name) else listOf(owned)
+        return (listOfNotNull(owned) + search.owners(name)).distinct()
     }
 
     val maxInputNameWords = allNameOwners.keys.maxOfOrNull { name -> name.count { it == ' ' } + 1 } ?: 1

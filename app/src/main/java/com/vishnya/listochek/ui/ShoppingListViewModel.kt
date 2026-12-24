@@ -336,7 +336,7 @@ internal class ShoppingListViewModel(
         text: String, mode: AdditionMode, voiceReview: Boolean, source: SubmittedText?, speech: SpeechDraft? = null,
         setEditor: Boolean = false,
     ) {
-        val currentCatalog = catalog.first { it != null } ?: return
+        val currentCatalog = repository.observeCatalog().first()
         val currentItems = repository.observeItems().first()
         val templates = if (setEditor) emptyList() else repository.observeProductSets().first()
         val corrections = if (speech != null) repository.observeVoiceCorrections().first() else emptyList()
@@ -404,6 +404,37 @@ internal class ShoppingListViewModel(
     fun editPurchaseName(index: Int, name: String) {
         val current = catalog.value ?: return
         editPurchase(index) { row -> PurchaseMatcher(current, "ru-RU").editName(row, name) }
+    }
+
+    fun splitPurchase(index: Int, afterWord: Int) {
+        val preview = mutablePreview.value ?: return
+        val row = preview.rows.getOrNull(index) ?: return
+        val current = catalog.value ?: return
+        if (preview.saving || row.sourceSet != null || row.setMatch != null) return
+        val matcher = PurchaseMatcher(current, "ru-RU", row.voiceLanguage)
+        replacePurchases(preview, index, 1, matcher.splitRow(row, afterWord))
+    }
+
+    fun mergePurchase(index: Int, neighbor: Int) {
+        val preview = mutablePreview.value ?: return
+        val start = minOf(index, neighbor)
+        if (preview.saving || kotlin.math.abs(index - neighbor) != 1 ||
+            start !in 0 until preview.rows.lastIndex) return
+        val first = preview.rows[start]
+        val second = preview.rows[start + 1]
+        if (first.sourceSet != null || second.sourceSet != null ||
+            first.setMatch != null || second.setMatch != null) return
+        val current = catalog.value ?: return
+        val matcher = PurchaseMatcher(current, "ru-RU", first.voiceLanguage ?: second.voiceLanguage)
+        replacePurchases(preview, start, 2, listOf(matcher.mergeRows(first, second)))
+    }
+
+    private fun replacePurchases(preview: PurchasePreview, start: Int, count: Int, replacements: List<PurchaseDraftRow>) {
+        mutablePreview.value = preview.copy(
+            rows = preview.rows.take(start) + replacements + preview.rows.drop(start + count),
+            decisions = emptyMap(), noteConflicts = emptyMap(), reviewedNotes = emptyMap(),
+            conflictName = null, error = null,
+        ).withPotentialDuplicates(items.value.orEmpty())
     }
 
     fun editPurchaseQuantity(index: Int, quantity: String) {

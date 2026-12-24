@@ -145,6 +145,39 @@ internal class PurchaseMatcher(
         return rows
     }
 
+    // Structural edits match the selected phrase as a single name, without re-segmenting it.
+    fun matchPhrase(name: String): PurchaseDraftRow = match(ParsedPurchase(name, cleanItemName(name)))
+
+    fun splitRow(row: PurchaseDraftRow, afterWord: Int): List<PurchaseDraftRow> {
+        val words = cleanItemName(row.name).split(' ')
+        require(afterWord in 1 until words.size)
+        return listOf(
+            matchPhrase(words.take(afterWord).joinToString(" ")).copy(
+                quantity = row.quantity, unit = row.unit, note = row.note,
+                included = row.included, templateIngredient = row.templateIngredient,
+            ),
+            matchPhrase(words.drop(afterWord).joinToString(" ")).copy(
+                included = row.included, templateIngredient = row.templateIngredient,
+            ),
+        )
+    }
+
+    fun mergeRows(first: PurchaseDraftRow, second: PurchaseDraftRow): PurchaseDraftRow {
+        val firstHasAmount = first.quantity.isNotBlank() || first.unit.isNotBlank()
+        val bothAmounts = firstHasAmount && (second.quantity.isNotBlank() || second.unit.isNotBlank())
+        val amountNote = if (bothAmounts) {
+            "${second.name}: ${second.quantity} ${second.unit}".trim()
+        } else ""
+        val nextName = second.name.let { if (it.drop(1).none(Char::isUpperCase)) it.replaceFirstChar(Char::lowercase) else it }
+        return matchPhrase(first.name + " " + nextName).copy(
+            quantity = if (firstHasAmount) first.quantity else second.quantity,
+            unit = if (firstHasAmount) first.unit else second.unit,
+            note = listOf(first.note, second.note, amountNote).filter(String::isNotBlank).joinToString("; "),
+            included = first.included || second.included,
+            templateIngredient = first.templateIngredient,
+        ).let { if (bothAmounts) it.copy(needsReview = true) else it }
+    }
+
     fun editName(row: PurchaseDraftRow, value: String): PurchaseDraftRow {
         val match = match(ParsedPurchase(row.original, cleanItemName(value)))
         return row.copy(
@@ -217,12 +250,10 @@ internal class PurchaseMatcher(
         }
         if (learnedChoice != null) trace?.invoke("correction=${item.name} product=${learnedChoice.productId}")
         val matches = exact.ifEmpty { listOfNotNull(learnedChoice).ifEmpty { grammatical(item.name) } }
-        val direct = matches.singleOrNull()
-        val phonetic = if (voiceLanguage != null && itemNameKey(item.name) != "тунец" && (matches.isEmpty() ||
-                exact.singleOrNull()?.let { catalog.isUserProduct(it.productId) } == true)) {
-            alternatives(item.name).filterNot { candidate -> matches.any { it.productId == candidate.productId } }
+        val product = matches.singleOrNull()
+        val phonetic = if (voiceLanguage != null && matches.isEmpty()) {
+            alternatives(item.name)
         } else emptyList()
-        val product = direct.takeUnless { phonetic.isNotEmpty() }
         val percentage = productPercentage(item.name)
         val base = percentage?.base?.let { rawBase ->
             exact(rawBase).ifEmpty { grammatical(rawBase) }.singleOrNull()?.name
@@ -233,7 +264,7 @@ internal class PurchaseMatcher(
         }
         val name = label ?: percentage?.copy(base = base ?: percentage.base)?.name ?: item.name
         val options = if (product == null) (matches + phonetic).ifEmpty {
-            if (voiceLanguage != null && (item.needsReview || ' ' in item.name)) emptyList()
+            if (voiceLanguage != null) emptyList()
             else catalog.closeInputNames(item.name).mapNotNull { id ->
                 catalog.inputLabel(id)?.takeIf { samePercentVariant(item.name, it) }?.let { PurchaseChoice(id, it) }
             }

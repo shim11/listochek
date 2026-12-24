@@ -48,7 +48,7 @@ internal class CatalogSearch(private val products: List<SearchProduct>) {
     fun exact(name: String): String? = owners(name).singleOrNull()
 
     fun owners(name: String): List<String> =
-        exactNames[itemNameKey(name)] ?: percentageNames[purchaseNameKey(name)].orEmpty().toList()
+        (exactNames[itemNameKey(name)] ?: percentageNames[purchaseNameKey(name)].orEmpty().toList()).distinct()
 
     fun closeInputNames(name: String): List<String> {
         val key = itemNameKey(name)

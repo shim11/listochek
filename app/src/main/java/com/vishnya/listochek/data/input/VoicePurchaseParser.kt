@@ -22,7 +22,15 @@ internal class VoicePurchaseParser(
                 trace?.invoke("review=self correction")
                 return@flatMap listOf(ParsedPurchase(remainder, remainder, needsReview = true))
             }
-            clauses(remainder).flatMap(::parseClause)
+            val clauses = clauses(remainder)
+            clauses.flatMap { clause ->
+                val rows = parseClause(clause)
+                if (clauses.size > 1 && !commas.containsMatchIn(clause) && rows.size > 1 && rows.all {
+                        it.quantity == null && !it.needsReview && matchName(it.name) == PurchaseAnalyzer.UNKNOWN_NAME &&
+                            !candidate(it.name)
+                    }) listOf(ParsedPurchase(clause.trim(), clause.trim()))
+                else rows
+            }
         }
 
     private fun clauses(text: String): List<String> {

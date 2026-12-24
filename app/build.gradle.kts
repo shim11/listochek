@@ -16,8 +16,8 @@ android {
         applicationId = "com.vishnya.listochek"
         minSdk = 23
         targetSdk = 36
-        versionCode = 16
-        versionName = "0.6.2"
+        versionCode = 20
+        versionName = "0.6.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

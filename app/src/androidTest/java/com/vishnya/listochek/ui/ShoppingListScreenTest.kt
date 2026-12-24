@@ -1347,6 +1347,7 @@ class ShoppingListScreenTest {
                 clickVisible(description = "Ввести голосом")
                 waitUntil { fake.attempts.size == attempt + 1 }
                 instrumentation.runOnMainSync { fake.attempts[attempt].events.result("Хобус") }
+                clickVisible(description = "Редактировать: Хобус")
                 bounds(text = "Какой товар вы имели в виду?")
                 clickVisible(text = "Хумус")
             }
@@ -1366,6 +1367,45 @@ class ShoppingListScreenTest {
             clickVisible(text = "Отменить")
             repository.awaitItems("отмена Хумуса") { it == before }
             assertTrue(repository.observeVoiceCorrections().first().isEmpty())
+        }
+    }
+
+    @Test
+    fun voicePreviewStructuralEditsAndCancellation() {
+        ui.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
+        val fake = TestSpeechSource()
+        val settings = VoiceSettings(context)
+        val previous = runBlocking { settings.values.first().addition }
+        try {
+            runBlocking { settings.select(AdditionMode.Preview) }
+            withList(0, voiceSource = fake) { repository, before ->
+                fun dictate(text: String) {
+                    val index = fake.attempts.size
+                    clickVisible(description = "Ввести голосом")
+                    waitUntil { fake.attempts.size == index + 1 }
+                    instrumentation.runOnMainSync { fake.attempts[index].events.result(text) }
+                    bounds(text = "Предварительный просмотр")
+                }
+                dictate("Туалетная бумага")
+                clickVisible(description = "Редактировать: Туалетная бумага")
+                clickVisible(text = "Разделить товар")
+                clickVisible(text = "Туалетная | бумага")
+                bounds(text = "Добавить (2)")
+                clickVisible(description = "Редактировать: Туалетная")
+                clickVisible(text = "Объединить со следующим")
+                bounds(text = "Добавить (1)")
+                bounds(text = "Туалетная бумага")
+                clickVisible(text = "Отмена")
+                assertEquals(before, repository.observeItems().first())
+                dictate("Квазиромашка Квазиперсик")
+                bounds(text = "Добавить (2)")
+                clickVisible(text = "Отмена")
+                assertEquals(before, repository.observeItems().first())
+                assertNull(repository.observeCatalog().first().resolve("Квазиромашка"))
+                assertNull(repository.observeCatalog().first().resolve("Квазиперсик"))
+            }
+        } finally {
+            runBlocking { settings.select(previous) }
         }
     }
 

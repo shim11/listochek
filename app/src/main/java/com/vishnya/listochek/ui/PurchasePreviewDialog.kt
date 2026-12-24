@@ -57,7 +57,7 @@ import com.vishnya.listochek.data.input.normalizeQuantity
 @Composable
 internal fun PurchasePreviewDialog(preview: PurchasePreview, model: ShoppingListViewModel) {
     if (preview.rows.size == 1 && 0 in preview.potential && preview.rows[0].valid &&
-        preview.rows[0].note.isBlank() && preview.recognition == null && preview.rows[0].voiceSpelling == null) {
+        preview.rows[0].note.isBlank() && preview.recognition == null && preview.rows[0].voiceLanguage == null) {
         CompactDuplicateDialog(preview, model)
         return
     }
@@ -127,7 +127,9 @@ internal fun PurchasePreviewDialog(preview: PurchasePreview, model: ShoppingList
                             }
                         }
                         androidx.compose.runtime.key(sourceSet?.ingredientId ?: index) {
-                            PreviewRow(index, row, implicitUnit.takeIf { sourceSet == null }, preview.saving, model, setStatus)
+                            PreviewRow(index, row, implicitUnit.takeIf { sourceSet == null }, preview.saving, model, setStatus,
+                                canMergePrevious = index > 0 && preview.rows[index - 1].sourceSet == null,
+                                canMergeNext = index < preview.rows.lastIndex && preview.rows[index + 1].sourceSet == null)
                         }
                         preview.noteConflicts[index]?.let { note ->
                             Text(stringResource(R.string.input_note_conflict, note.existing.orEmpty(),
@@ -247,8 +249,11 @@ private fun previewName(row: PurchaseDraftRow): String {
 private fun PreviewRow(
     index: Int, row: PurchaseDraftRow, implicitUnit: String?, saving: Boolean, model: ShoppingListViewModel,
     setStatus: Int? = null,
+    canMergePrevious: Boolean = false,
+    canMergeNext: Boolean = false,
 ) {
-    var editing by rememberSaveable { mutableStateOf(false) }
+    var editing by rememberSaveable(row.original, index) { mutableStateOf(false) }
+    var choosingSplit by remember(row.original, index) { mutableStateOf(false) }
     val quantityView = remember { BringIntoViewRequester() }
     LaunchedEffect(editing, row.included) {
         if (editing && row.included && row.sourceSet != null) {
@@ -269,13 +274,13 @@ private fun PreviewRow(
             ))
             val amount = if (row.quantity.isBlank()) row.unit.takeUnless { unitWithoutAmount }.orEmpty()
                 else listOfNotNull(row.quantity, row.unit.ifBlank { implicitUnit.orEmpty() }.ifBlank { null }).joinToString(" ")
-            val status = stringResource(setStatus ?: when (row.status) {
+            val status = if (row.voiceLanguage != null && setStatus == null && row.status == PurchaseRowStatus.Catalog) "" else stringResource(setStatus ?: when (row.status) {
                 PurchaseRowStatus.Catalog -> R.string.input_known
                 PurchaseRowStatus.New -> R.string.input_new
                 PurchaseRowStatus.Ambiguous -> R.string.input_ambiguous
             })
             val details = listOf(amount, row.note, status).filter(String::isNotBlank).joinToString(" · ")
-            Text(details, style = MaterialTheme.typography.bodySmall.copy(
+            if (details.isNotBlank()) Text(details, style = MaterialTheme.typography.bodySmall.copy(
                 fontSize = size.detail, lineHeight = size.detail * 1.4f,
             ), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -284,7 +289,7 @@ private fun PreviewRow(
         }
     }
     if (!row.included) return
-    if (editing || row.needsReview) {
+    if (editing || row.needsReview && row.voiceLanguage == null) {
         Column(Modifier.fillMaxWidth().padding(start = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (row.needsReview) Text(
                 stringResource(R.string.input_original, row.original),
@@ -329,6 +334,42 @@ private fun PreviewRow(
                 }
             }
             if (editing) {
+                if (row.voiceLanguage != null && row.sourceSet == null) {
+                    val words = row.name.trim().split(Regex("\\s+"))
+                    FlowRow {
+                        if (words.size > 1) TextButton(onClick = { choosingSplit = true }, enabled = !saving) {
+                            Text(stringResource(R.string.voice_split))
+                        }
+                        if (canMergePrevious) TextButton(onClick = {
+                            model.mergePurchase(index, index - 1)
+                            editing = true
+                        }, enabled = !saving) { Text(stringResource(R.string.voice_merge_previous)) }
+                        if (canMergeNext) TextButton(onClick = {
+                            model.mergePurchase(index, index + 1)
+                            editing = true
+                        }, enabled = !saving) { Text(stringResource(R.string.voice_merge_next)) }
+                    }
+                    if (choosingSplit) AlertDialog(
+                        onDismissRequest = { choosingSplit = false },
+                        title = { Text(stringResource(R.string.voice_split)) },
+                        text = {
+                            Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                                if (row.quantity.isNotBlank() || row.unit.isNotBlank() || row.note.isNotBlank())
+                                    Text(stringResource(R.string.voice_split_details))
+                                for (boundary in 1 until words.size) {
+                                    TextButton(onClick = {
+                                        choosingSplit = false
+                                        model.splitPurchase(index, boundary)
+                                    }) {
+                                        Text(words.take(boundary).joinToString(" ") + " | " + words.drop(boundary).joinToString(" "))
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {},
+                        dismissButton = { TextButton(onClick = { choosingSplit = false }) { Text(stringResource(R.string.cancel)) } },
+                    )
+                }
                 OutlinedTextField(
                     row.quantity, { model.editPurchaseQuantity(index, it) },
                     enabled = !saving, label = { Text(stringResource(R.string.input_quantity)) },
@@ -355,7 +396,7 @@ private fun PreviewRow(
             }
         }
     }
-    if (row.sourceSet == null && row.voiceSpelling != null && row.productId != null && !row.needsReview) {
+    if (editing && row.sourceSet == null && row.voiceSpelling != null && row.productId != null && !row.needsReview) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             val label = stringResource(R.string.voice_remember_correction)
             Checkbox(row.rememberVoice, onCheckedChange = { model.rememberVoiceCorrection(index, it) },

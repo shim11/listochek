@@ -46,9 +46,17 @@ internal class PurchaseAnalyzer(
         val known: (String) -> Boolean = { evidence(it) != UNKNOWN_NAME }
         val whole = grammar?.parseItem(fragment, known, voiceEvidence != null) ?: ParsedPurchase(fragment, cleanItemName(fragment))
         if (!whole.needsReview && evidence(whole.name) != UNKNOWN_NAME) return listOf(whole)
+        // Preserve an explicitly quantified unknown product name if its modifiers form one noun phrase.
+        if (voiceEvidence != null && !whole.needsReview && whole.quantity != null &&
+            whole.unit != null && whole.name.split(' ').dropLast(1).all { descriptor.matches(fillerKey(it)) }) {
+            return listOf(whole)
+        }
 
         val tokens = tokenPattern.findAll(fragment).toList()
         val keys = tokens.map { fillerKey(it.value) }
+        if (voiceEvidence != null && !whole.needsReview && whole.quantity == null && tokens.size == 2 &&
+            keys.last().any(Char::isLetter) && keys.last().any(Char::isDigit) &&
+            evidence(tokens.last().value) == UNKNOWN_NAME) return listOf(whole)
         if (grammar != null && keys.any { it in commandWords }) return listOf(whole.copy(needsReview = true))
         if (grammar != null && keys.all { it in allFillers }) return listOf(whole.copy(needsReview = true))
         val best = arrayOfNulls<Segment>(tokens.size + 1)
@@ -69,14 +77,17 @@ internal class PurchaseAnalyzer(
                     (start == 0 || keys[start - 1] in listConnectors) &&
                     (end == tokens.size || keys[end] in listConnectors)
                 val nameWords = tokenPattern.findAll(item.name).count()
-                val heardCandidate = match == UNKNOWN_NAME && nameWords == 1 &&
+                val heardCandidate = match == UNKNOWN_NAME && nameWords <= maxNameWords &&
                     voiceEvidence?.invoke(item.name) == true
-                if (item.needsReview || match == UNKNOWN_NAME && !heardCandidate && !eligibleUnknown(item, bounded)) continue
+                val unknownAllowed = if (voiceEvidence != null) nameWords == 1 &&
+                    eligibleUnknown(item, true) && !RussianPurchaseGrammar.standaloneVoiceAmount(item.name)
+                    else eligibleUnknown(item, bounded)
+                if (item.needsReview || match == UNKNOWN_NAME && !heardCandidate && !unknownAllowed) continue
                 val amountWords = item.amountWords
                 val quality = when {
-                    heardCandidate -> 3
+                    heardCandidate -> if (nameWords == 1) 3 else 14 * nameWords
                     match == UNKNOWN_NAME -> -7 * nameWords
-                    else -> 12 * nameWords + 4 * (nameWords - 1) + match
+                    else -> (if (voiceEvidence != null) 30 else 12) * nameWords + 4 * (nameWords - 1) + match
                 }
                 val score = quality + 4 * amountWords + (if (item.amountFirst) 1 else 0) + scores[end]
                 if (score >= scores[start]) {
@@ -120,11 +131,16 @@ internal class PurchaseAnalyzer(
             }
         }
         val supportedItems = segments.count { it.item != null }
+        if (voiceEvidence != null && !whole.needsReview && whole.quantity == null &&
+            tokens.size >= 2 && keys.dropLast(1).all { descriptor.matches(it) } &&
+            evidence(tokens.last().value) != UNKNOWN_NAME &&
+            segments.dropLast(1).none { it.item?.let { item -> evidence(item.name) != UNKNOWN_NAME } == true } &&
+            voiceEvidence.invoke(whole.name) == false) return listOf(whole)
         val attributed = segments.any { it.item?.quantity != null }
         val internalJoiner = segments.any { it.item == null && it.start !in skipped && keys[it.start] in phraseJoiners }
         val conflictingClause = keys.any { it in listConnectors } ||
             segments.count { it.item?.quantity != null } > 1 || supportedItems > 2
-        if (supportedItems == 0 || supportedItems == 1 && (!attributed || whole.needsReview) && skipped.isEmpty() ||
+        if (supportedItems == 0 || voiceEvidence == null && supportedItems == 1 && (!attributed || whole.needsReview) && skipped.isEmpty() ||
             internalJoiner) {
             return listOf(whole.copy(needsReview = whole.needsReview ||
                 internalJoiner && (keys.last() in phraseJoiners || conflictingClause || attributed && whole.quantity == null) ||
@@ -182,6 +198,7 @@ internal class PurchaseAnalyzer(
         const val INFLECTED_NAME = 1
         const val EXACT_NAME = 2
         private val tokenPattern = Regex("\\S+")
+        private val descriptor = Regex("[а-я]+(?:ое|ее|ая|яя|ые|ие|ого|его|ному|ного|ных|ними|ых|их)$")
         private val listConnectors = setOf("и", "а")
         private val boundaryFillers = listConnectors + setOf("ну", "еще", "пожалуйста")
         private val quantityFillers = setOf("в", "на")
@@ -509,7 +526,7 @@ internal object RussianPurchaseGrammar {
         "помидора" to listOf("помидоры", "помидор"),
         "яблок" to listOf("яблоки", "яблоко"), "яблока" to listOf("яблоки", "яблоко"),
         "моркови" to listOf("морковь"), "картошки" to listOf("картошка"),
-        "масла" to listOf("масло"),
+        "масла" to listOf("масло"), "полотенец" to listOf("полотенца"),
     )
     private val endings = listOf(
         "ого" to listOf("ый", "ой", "ое"), "его" to listOf("ий", "ее"),

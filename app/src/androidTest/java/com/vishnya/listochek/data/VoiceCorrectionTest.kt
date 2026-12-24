@@ -145,6 +145,19 @@ class VoiceCorrectionTest {
         assertEquals(previous, repository.observeItems().first().single())
     }
 
+    @Test fun freshlyAddedProductAndAliasAreAvailableToVoice() = withRepository { repository ->
+        val item = (repository.addItem("Квазиромашка") as ItemWriteResult.Saved).item
+        val productId = requireNotNull(item.productId)
+        val fresh = PurchaseMatcher(repository.observeCatalog().first(), "ru", "ru-RU")
+        assertEquals(productId, fresh.analyze("Квазиромашка").single().productId)
+        assertTrue(repository.editItem(item.id, item.displayName, "", "", "",
+            com.vishnya.listochek.data.catalog.CatalogEdits(addedAliases = listOf("Квазицветок"))) is ItemWriteResult.Saved)
+        val updated = PurchaseMatcher(repository.observeCatalog().first(), "ru", "ru-RU")
+        val row = updated.analyze("Квазицветок").single()
+        assertEquals(productId, row.productId)
+        assertTrue(row.valid)
+    }
+
     private suspend fun save(repository: ShoppingListRepository, spelling: String, label: String, id: String) =
         repository.addPurchases(listOf(PurchaseAddition(label, id,
             voiceCorrection = NewVoiceCorrection("ru-RU", spelling, id)))) as PurchaseGroupResult.Saved

@@ -12,27 +12,45 @@ internal class VoiceNameIndex(names: List<VoiceName>) {
 
     private val byLength = names.mapNotNull { name ->
         key(name.term)?.let { Entry(name, it) }
-    }.groupBy { it.key.spelling.length }
+    }.groupBy { it.key.spelling.count { char -> char == ' ' } to it.key.spelling.length }
 
     fun candidates(
         text: String, activeProducts: Set<String>, userNames: VoiceNameIndex,
         usage: (String) -> Long, owns: (VoiceName) -> Boolean, trace: ((String) -> Unit)? = null,
     ): List<String> {
         val query = key(text) ?: return emptyList()
-        if (adjective.containsMatchIn(query.spelling)) return emptyList()
+        if (' ' !in query.spelling && adjective.containsMatchIn(query.spelling)) return emptyList()
         val length = query.spelling.length
-        val limit = if (length <= 5) 10 else 13
+        val wordCount = query.spelling.count { it == ' ' }
+        val limit = when {
+            length <= 5 -> 6
+            length <= 8 -> 9
+            else -> 12
+        }
         val ranked = mutableMapOf<String, Rank>()
         for (size in length - 2..length + 2) {
-            for (entry in byLength[size].orEmpty().asSequence() + userNames.byLength[size].orEmpty().asSequence()) {
+            for (entry in byLength[wordCount to size].orEmpty().asSequence() + userNames.byLength[wordCount to size].orEmpty().asSequence()) {
                 if (entry.key.spelling.first() != query.spelling.first() &&
                     entry.key.sound.first() != query.sound.first()) continue
                 if (abs(entry.key.sound.length - query.sound.length) > 1) continue
                 val soundDistance = distance(entry.key.sound, query.sound)
-                if (soundDistance > 4) continue
+                if (soundDistance > 4 || length <= 4 && soundDistance != 0) continue
                 val editDistance = distance(entry.key.spelling, query.spelling)
+                val literalEdits = distance(entry.key.spelling, query.spelling, literal = true)
+                val literalLimit = if (length <= 4) 4 else if (wordCount == 0) 8 else 12
+                if (literalEdits > literalLimit) continue
+                // Two edits in a short word need additional agreement at the end.
+                if (length <= 5 && literalEdits > 4 && entry.key.spelling.last() != query.spelling.last()) continue
+                if (wordCount > 0 && query.spelling.split(' ').zip(entry.key.spelling.split(' ')).any { (heard, term) ->
+                        val wordLimit = when (minOf(heard.length, term.length)) {
+                            in 0..3 -> 0
+                            in 4..5 -> 4
+                            else -> 8
+                        }
+                        distance(heard, term, literal = true) > wordLimit
+                    }) continue
                 val total = editDistance + soundDistance / 2
-                if (total > limit || !owns(entry.name)) continue
+                if (total > limit || editDistance * 5 > length * 8 || !owns(entry.name)) continue
                 val score = total * 16 - (if (entry.name.productId in activeProducts) 4 else 0) -
                     usage(entry.name.productId).coerceIn(0, 3).toInt()
                 val rank = Rank(entry, editDistance, soundDistance, score)
@@ -49,7 +67,7 @@ internal class VoiceNameIndex(names: List<VoiceName>) {
 
     private fun key(text: String): Key? {
         val term = itemNameKey(text).replace('ё', 'е')
-        if (term.length !in 4..24 || !letters.matches(term)) return null
+        if (term.length !in 4..80 || !letters.matches(term)) return null
         val spelling = term.replace("дж", "ж").replace("тч", "ч").filterNot { it in "ьъ" }
         val sound = spelling.filterNot { it in vowels }.map {
             when (it) {
@@ -67,7 +85,7 @@ internal class VoiceNameIndex(names: List<VoiceName>) {
     }
 
     // Взвешенное расстояние Дамерау — Левенштейна с соседней перестановкой.
-    private fun distance(first: String, second: String): Int {
+    private fun distance(first: String, second: String, literal: Boolean = false): Int {
         var earlier = IntArray(second.length + 1)
         var previous = IntArray(second.length + 1) { it * 4 }
         var current = IntArray(second.length + 1)
@@ -75,7 +93,7 @@ internal class VoiceNameIndex(names: List<VoiceName>) {
             current[0] = (i + 1) * 4
             for (j in second.indices) {
                 current[j + 1] = minOf(previous[j + 1] + 4, current[j] + 4,
-                    previous[j] + substitution(first[i], second[j]))
+                    previous[j] + if (literal && first[i] != second[j]) 4 else substitution(first[i], second[j]))
                 if (i > 0 && j > 0 && first[i] == second[j - 1] && first[i - 1] == second[j]) {
                     current[j + 1] = minOf(current[j + 1], earlier[j - 1] + 3)
                 }
@@ -96,7 +114,7 @@ internal class VoiceNameIndex(names: List<VoiceName>) {
     }
 
     private companion object {
-        val letters = Regex("[а-я]+")
+        val letters = Regex("[а-я]+(?: [а-я]+)*")
         val adjective = Regex("(?:ое|ее|ая|яя|ые|ие|ого|его|ному|ного|ных|ными)$")
         const val vowels = "аеёиоуыэюя"
         val consonants = listOf("бпм", "вф", "гкх", "дтн", "зсц", "жшчщ", "рл")

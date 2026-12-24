@@ -188,21 +188,248 @@ class SpeechSessionTest {
         assertEquals("Яйца\nЯйца", drafts.single().text)
     }
 
+    @Test fun latestPartialIsReplacedByFinalAndOnlyStopPublishesDictation() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add)
+        session.start(VoiceOptions(), true)
+        val events = source.attempts.single().events
+        events.ready()
+        events.beginning()
+        events.partial("два литра")
+        events.partial("два литра молока упаковка")
+        events.processing()
+        session.stop()
+        assertTrue(drafts.isEmpty())
+        events.result("два литра молока упаковку яиц")
+        assertEquals("два литра молока упаковку яиц", drafts.single().text)
+        assertEquals(1, source.attempts.size)
+    }
+
+    @Test fun accumulatedPartialAfterSegmentsKeepsOnlyNewTailOnError() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add)
+        session.start(VoiceOptions(), true)
+        val events = source.attempts.single().events
+        events.segment("Два литра молока")
+        events.partial("два литра молока,")
+        assertEquals("Два литра молока", session.state.value.transcript)
+        events.partial("два литра молока, упаковку яиц")
+        events.partial("два литра молока, упаковку яиц")
+        events.error(SpeechProblem.Network)
+        awaitAttempts(source, 2)
+        session.stop()
+        source.attempts[1].events.result("килограмм помидоров полкило огурцов")
+        assertEquals(listOf("Два литра молока", "упаковку яиц", "килограмм помидоров полкило огурцов"),
+            drafts.single().parts)
+    }
+
+    @Test fun cumulativeFinalWithPunctuationKeepsOnlyNewTextAndAlignedAlternatives() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add)
+        session.start(VoiceOptions(), true)
+        val events = source.attempts.single().events
+        events.segment("Два литра молока")
+        events.segment("Упаковку яиц")
+        events.beginning()
+        session.stop()
+        events.result(listOf(
+            SpeechAlternative("два литра молока, упаковку яиц, килограмм помидоров", .7f),
+            SpeechAlternative("Два литра молока упаковку яиц килограмм помидор", .4f),
+        ))
+        assertEquals(listOf("Два литра молока", "Упаковку яиц", "килограмм помидоров"), drafts.single().parts)
+        assertEquals(listOf("килограмм помидоров", "килограмм помидор"),
+            drafts.single().variants.single().alternatives.map { it.text })
+    }
+
+    @Test fun repeatedProductInNewSegmentOrFreshFinalIsRetained() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add)
+        session.start(VoiceOptions(), true)
+        val events = source.attempts.single().events
+        events.segment("Яйца")
+        events.beginning()
+        events.partial("Яйца")
+        events.segment("Яйца")
+        events.beginning()
+        session.stop()
+        events.result("Яйца")
+        assertEquals(listOf("Яйца", "Яйца", "Яйца"), drafts.single().parts)
+    }
+
+    @Test fun stopDuringSegmentProcessingStopsRecognizerWhenItReturnsToListening() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add)
+        session.start(VoiceOptions(), true)
+        val first = source.attempts.single()
+        first.events.processing()
+        session.stop()
+        assertFalse(first.stopped)
+        first.events.segment("Молоко")
+        assertTrue(first.stopped)
+        first.events.segment("Яйца")
+        first.events.endSegments()
+        assertEquals("Молоко\nЯйца", drafts.single().text)
+    }
+
+    @Test fun userStopAfterSegmentAndEndOfSpeechRequestsTerminalImmediately() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val logs = mutableListOf<String>()
+        val session = SpeechSession(source, this, drafts::add, log = logs::add)
+        session.start(VoiceOptions(), true)
+        val first = source.attempts.single()
+        first.events.segment("Молоко")
+        first.events.segment("Яйца")
+        first.events.processing()
+        session.stop()
+        session.stop()
+        assertEquals(1, first.stopCount)
+        assertTrue(drafts.isEmpty())
+        first.events.endSegments()
+        first.events.result("Молоко Яйца")
+        assertEquals(listOf("Молоко", "Яйца"), drafts.single().parts)
+        assertEquals(SpeechState(), session.state.value)
+        assertEquals(1, source.attempts.size)
+        assertTrue(logs.any { "stopListening reason=user afterEndOfSpeech=true segmented=true" in it })
+        assertFalse(logs.any { "timeout" in it })
+    }
+
+    @Test fun userStopWithPendingSegmentWaitsForFinalAndKeepsItOnce() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add)
+        session.start(VoiceOptions(), true)
+        val first = source.attempts.single()
+        first.events.segment("Молоко")
+        first.events.partial("Молоко, упако")
+        first.events.processing()
+        session.stop()
+        assertTrue(first.stopped)
+        assertTrue(drafts.isEmpty())
+        first.events.partial("Молоко, упаковку яиц")
+        first.events.segment("Упаковку яиц")
+        first.events.result("Молоко упаковку яиц")
+        first.events.endSegments()
+        assertEquals(1, first.stopCount)
+        assertEquals(listOf("Молоко", "Упаковку яиц"), drafts.single().parts)
+    }
+
+    @Test fun userStopKeepsUncommittedTailWhenTerminalRepeatsOnlyCommittedSegments() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add)
+        session.start(VoiceOptions(), true)
+        val first = source.attempts.single()
+        first.events.segment("Молоко")
+        first.events.partial("Молоко, Яйца")
+        first.events.processing()
+        session.stop()
+        first.events.result("Молоко")
+        first.events.endSegments()
+        assertEquals(listOf("Молоко", "Яйца"), drafts.single().parts)
+    }
+
+    @Test fun userStopKeepsPendingWordsBeyondTheLastSegment() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add)
+        session.start(VoiceOptions(), true)
+        val first = source.attempts.single()
+        first.events.segment("Молоко")
+        first.events.partial("Молоко, Яйца Хлеб")
+        first.events.processing()
+        session.stop()
+        first.events.segment("Яйца")
+        first.events.endSegments()
+        assertEquals(listOf("Молоко", "Яйца", "Хлеб"), drafts.single().parts)
+    }
+
+    @Test fun requestedSegmentModeStopsBeforeFirstSegmentAndKeepsPendingOnTimeout() = runBlocking {
+        val source = FakeSpeech(requestsSegments = true)
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add, stopTimeout = 40)
+        session.start(VoiceOptions(), true)
+        val first = source.attempts.single()
+        first.events.partial("Молоко")
+        first.events.processing()
+        session.stop()
+        assertTrue(first.stopped)
+        assertTrue(drafts.isEmpty())
+        withTimeout(1_000) { while (drafts.isEmpty()) delay(2) }
+        first.events.result("Молоко")
+        assertEquals(listOf("Молоко"), drafts.single().parts)
+        assertEquals(SpeechState(), session.state.value)
+    }
+
+    @Test fun ordinaryShortInputAfterEndOfSpeechStillWaitsForResult() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add)
+        session.start(VoiceOptions(), false)
+        val first = source.attempts.single()
+        first.events.partial("Молоко")
+        first.events.processing()
+        session.stop()
+        assertFalse(first.stopped)
+        first.events.result("Молоко")
+        assertEquals(listOf(SpeechDraft("Молоко", VoiceOptions(), false)), drafts)
+    }
+
+    @Test fun watchdogRequestsFinalAndRetriesInsteadOfPublishingDuringDictation() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add, attemptTimeout = 30, stopTimeout = 100)
+        session.start(VoiceOptions(), true)
+        val first = source.attempts.single()
+        first.events.partial("Молоко")
+        withTimeout(1_000) { while (!first.stopped) delay(2) }
+        assertTrue(drafts.isEmpty())
+        first.events.result("Два литра молока")
+        awaitAttempts(source, 2)
+        assertTrue(drafts.isEmpty())
+        session.stop()
+        source.attempts[1].events.result("Яйца")
+        assertEquals("Два литра молока\nЯйца", drafts.single().text)
+    }
+
+    @Test fun missingTerminalAfterWatchdogPreservesPartialAndEarlierFinal() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val session = SpeechSession(source, this, drafts::add, attemptTimeout = 40, stopTimeout = 20)
+        session.start(VoiceOptions(), true)
+        source.attempts[0].events.result("Молоко")
+        awaitAttempts(source, 2)
+        source.attempts[1].events.partial("Яйца")
+        awaitAttempts(source, 3)
+        assertTrue(source.attempts[1].closed)
+        assertTrue(drafts.isEmpty())
+        assertEquals("Молоко\nЯйца", session.state.value.transcript)
+        session.stop()
+        source.attempts[2].events.result("Хлеб")
+        assertEquals("Молоко\nЯйца\nХлеб", drafts.single().text)
+    }
+
     private suspend fun awaitAttempts(source: FakeSpeech, count: Int) = withTimeout(1_000) {
         while (source.attempts.size < count) delay(2)
     }
 
-    private class FakeSpeech : SpeechSource {
+    private class FakeSpeech(private val requestsSegments: Boolean = false) : SpeechSource {
         val attempts = mutableListOf<Attempt>()
-        override fun create(options: VoiceOptions) = Attempt().also(attempts::add)
+        override fun create(options: VoiceOptions) = Attempt(requestsSegments).also(attempts::add)
     }
 
-    private class Attempt : SpeechAttempt {
+    private class Attempt(override val requestsSegments: Boolean) : SpeechAttempt {
         lateinit var events: SpeechEvents
         var stopped = false
+        var stopCount = 0
         var closed = false
         override fun start(events: SpeechEvents) { this.events = events }
-        override fun stop() { stopped = true }
+        override fun stop() { stopped = true; stopCount++ }
         override fun close() { closed = true }
     }
 }

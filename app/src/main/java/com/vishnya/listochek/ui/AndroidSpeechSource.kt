@@ -6,6 +6,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
@@ -32,8 +34,10 @@ internal class AndroidSpeechSource(private val context: Context) : SpeechSource 
 
 private class SessionSupport(
     var localModelAvailable: Boolean? = null,
-    var allowSegments: Boolean = true,
+    var segmentMode: SegmentMode = SegmentMode.MinimumLength,
 )
+
+private enum class SegmentMode { MinimumLength, Silence, None }
 
 private class AndroidSpeechAttempt(
     private val context: Context,
@@ -48,13 +52,27 @@ private class AndroidSpeechAttempt(
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, options.language)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, MAX_SPEECH_RESULTS)
-        if (continuous && support.allowSegments && Build.VERSION.SDK_INT >= 33) requestSegments(this)
+        if (continuous && Build.VERSION.SDK_INT >= 33) requestSegments(this)
     }
+
     @RequiresApi(33)
     private fun requestSegments(intent: Intent) {
+        val minimum = RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS
         val silence = RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS
-        intent.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, silence)
-        intent.putExtra(silence, 1_800L)
+        intent.removeExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION)
+        intent.removeExtra(minimum)
+        intent.removeExtra(silence)
+        when (support.segmentMode) {
+            SegmentMode.MinimumLength -> {
+                intent.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, minimum)
+                intent.putExtra(minimum, DICTATION_MINIMUM_MS)
+            }
+            SegmentMode.Silence -> {
+                intent.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, silence)
+                intent.putExtra(silence, 4_000)
+            }
+            SegmentMode.None -> Unit
+        }
     }
 
     private var recognizer: SpeechRecognizer? = null
@@ -62,6 +80,9 @@ private class AndroidSpeechAttempt(
     private var supportTimeout: Runnable? = null
     private var listening = false
     private var stopping = false
+
+    override val requestsSegments: Boolean
+        get() = Build.VERSION.SDK_INT >= 33 && request.hasExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION)
 
     override fun start(events: SpeechEvents) {
         this.events = events
@@ -88,13 +109,17 @@ private class AndroidSpeechAttempt(
         val local = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
         recognizer = local
         val timeout = Runnable {
-            if (recognizer === local && !listening) localUnavailable()
+            if (recognizer === local && !listening) {
+                trace("local support check timed out")
+                localUnavailable()
+            }
         }
         supportTimeout = timeout
         handler.postDelayed(timeout, 3_000)
         val languageRequest = Intent(request).apply {
             removeExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION)
             removeExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS)
+            removeExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS)
         }
         local.checkRecognitionSupport(languageRequest, context.mainExecutor, object : RecognitionSupportCallback {
             override fun onSupportResult(support: RecognitionSupport) {
@@ -107,7 +132,10 @@ private class AndroidSpeechAttempt(
             }
 
             override fun onError(error: Int) {
-                if (recognizer === local && !stopping && !listening) localUnavailable()
+                if (recognizer === local && !stopping && !listening) {
+                    trace("local support check error=$error")
+                    localUnavailable()
+                }
             }
         })
     }
@@ -139,9 +167,18 @@ private class AndroidSpeechAttempt(
     }
 
     private fun listen(target: SpeechRecognizer, local: Boolean) = safely(SpeechProblem.Other) {
-        trace("recognizer=${if (local) "local" else "system"} segmentedRequested=${continuous && support.allowSegments && Build.VERSION.SDK_INT >= 33}")
+        val mode = if (continuous && Build.VERSION.SDK_INT >= 33) support.segmentMode else SegmentMode.None
+        val configuredService = if (local) "on-device" else runCatching {
+            Settings.Secure.getString(context.contentResolver, "voice_recognition_service")
+        }.getOrNull()
+        trace("Android startListening recognizer=${if (local) "local" else "system"} " +
+            "configuredService=$configuredService api=${Build.VERSION.SDK_INT} segmentMode=$mode " +
+            "minimumMs=${request.getIntExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 0)} " +
+            "silenceMs=${request.getIntExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 0)}")
         var heardSpeech = false
         var ready = false
+        var receivedSegments = false
+        val startedAt = SystemClock.elapsedRealtime()
         target.setRecognitionListener(object : RecognitionListener {
             private fun current(event: String): SpeechEvents? {
                 if (recognizer === target) return events
@@ -174,24 +211,41 @@ private class AndroidSpeechAttempt(
                 }
             }
 
-            override fun onResults(results: Bundle?) { current("final")?.result(results.alternatives()) }
+            override fun onResults(results: Bundle?) {
+                current("final")?.let {
+                    trace("Android onResults segmentMode=$mode receivedSegments=$receivedSegments stopping=$stopping")
+                    if (mode == SegmentMode.MinimumLength && !stopping && !receivedSegments &&
+                        SystemClock.elapsedRealtime() - startedAt < DICTATION_MINIMUM_MS) {
+                        // Some services ignore the requested mode. Try the other type on the next attempt.
+                        support.segmentMode = SegmentMode.Silence
+                        trace("early ordinary final; next attempt requests silence segmentation")
+                    }
+                    it.result(results.alternatives())
+                }
+            }
 
             override fun onSegmentResults(segmentResults: Bundle) {
                 current("segment")?.let {
                     heardSpeech = true
+                    receivedSegments = true
                     it.segment(segmentResults.alternatives())
                 }
             }
 
-            override fun onEndOfSegmentedSession() { current("end segments")?.endSegments() }
+            override fun onEndOfSegmentedSession() {
+                current("end segments")?.let {
+                    trace("Android onEndOfSegmentedSession segmentMode=$mode receivedSegments=$receivedSegments stopping=$stopping")
+                    it.endSegments()
+                }
+            }
 
             override fun onError(error: Int) {
                 val sink = current("error $error") ?: return
                 trace("Android error code=$error")
                 val problem = speechProblem(error)
-                if (Build.VERSION.SDK_INT >= 33 && support.allowSegments && continuous && !ready &&
+                if (Build.VERSION.SDK_INT >= 33 && mode != SegmentMode.None && !ready &&
                     !heardSpeech && !stopping && error == SpeechRecognizer.ERROR_CLIENT) {
-                    retryWithoutSegments(local)
+                    retrySegmentation(local)
                 } else if (local && options.method == SpeechMethod.Automatic && !heardSpeech && !stopping &&
                     problem in setOf(SpeechProblem.LanguageUnavailable, SpeechProblem.Network, SpeechProblem.Other)) {
                     localUnavailable()
@@ -205,17 +259,18 @@ private class AndroidSpeechAttempt(
     }
 
     @RequiresApi(33)
-    private fun retryWithoutSegments(local: Boolean) {
-        trace("restart without segmentation after client error before readiness")
-        support.allowSegments = false
-        request.removeExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION)
-        request.removeExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS)
+    private fun retrySegmentation(local: Boolean) {
+        val previous = support.segmentMode
+        support.segmentMode = if (previous == SegmentMode.MinimumLength) SegmentMode.Silence else SegmentMode.None
+        trace("restart segmentMode=$previous -> ${support.segmentMode} after client error before readiness")
+        requestSegments(request)
         releaseRecognizer()
         if (local) startKnownLocal() else startSystem()
     }
 
     override fun stop() {
         stopping = true
+        trace("Android stop requested listening=$listening requestsSegments=$requestsSegments")
         if (!listening) events?.error(SpeechProblem.Silence)
         else safely(SpeechProblem.Interrupted) { recognizer?.stopListening() }
     }
@@ -235,7 +290,10 @@ private class AndroidSpeechAttempt(
         val current = recognizer
         recognizer = null
         listening = false
-        current?.destroy()
+        if (current != null) {
+            trace("Android destroy recognizer")
+            current.destroy()
+        }
     }
 
     private inline fun safely(fallback: SpeechProblem, operation: () -> Unit) {
@@ -248,6 +306,8 @@ private class AndroidSpeechAttempt(
         }
     }
 }
+
+private const val DICTATION_MINIMUM_MS = 30_000
 
 private fun Bundle?.bestText(): String = this?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
     ?.firstOrNull(String::isNotBlank).orEmpty()

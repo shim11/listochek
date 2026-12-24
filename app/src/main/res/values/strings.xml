@@ -281,4 +281,8 @@
         <item quantity="many">%1$d покупок</item>
         <item quantity="other">%1$d покупки</item>
     </plurals>
+    <string name="voice_split">Разделить товар</string>
+    <string name="voice_split_details">Количество, единица и примечание останутся у первой части. Их можно изменить карандашиком.</string>
+    <string name="voice_merge_previous">Объединить с предыдущим</string>
+    <string name="voice_merge_next">Объединить со следующим</string>
 </resources>
