@@ -104,7 +104,7 @@ internal fun ShoppingItems(
     val maxSpeed = with(density) { 840.dp.toPx() }
     val draggedId = drag?.id
     val firstId = ordered.firstOrNull()?.id
-    val revealed = reveal?.let { firstId == it.id && ordered.take(it.rows.size) == it.rows } == true
+    val revealed = loaded && reveal?.let { firstId == it.id && ordered.take(it.rows.size) == it.rows } == true
     LaunchedEffect(reveal, revealed) {
         if (reveal == null || !revealed) return@LaunchedEffect
         val departmentIndex = departments.indexOfFirst { group -> group.items.any { it.id == reveal.id } }
@@ -206,7 +206,8 @@ internal fun ShoppingItems(
         val up = stringResource(R.string.move_up)
         val down = stringResource(R.string.move_down)
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-            if (loaded && active.isEmpty()) {
+            if (!loaded) return@LazyColumn
+            if (active.isEmpty()) {
                 item(key = "empty") {
                     val message = if (purchased.isEmpty()) R.string.shopping_list_empty else R.string.all_purchased
                     Text(

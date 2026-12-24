@@ -142,8 +142,14 @@ internal fun ShoppingListScreen(
     val settingsScope = rememberCoroutineScope()
     val shopping = LocalAppearance.current.shopping
     val otherLabel = stringResource(R.string.other_category)
+    // Если товары пришли раньше каталога, временный заголовок «Другое» станет
+    // якорем LazyColumn и уведёт список вниз при появлении остальных отделов.
+    val listReady = items != null && (!shopping || catalog != null)
     val departments = remember(shopping, active, catalog, otherLabel) {
-        if (shopping) shoppingDepartments(active, otherLabel) { catalog?.category(it)?.label } else emptyList()
+        val snapshot = catalog
+        if (shopping && snapshot != null) {
+            shoppingDepartments(active, otherLabel) { snapshot.category(it)?.label }
+        } else emptyList()
     }
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var restoreTextKeyboard by rememberSaveable { mutableStateOf(false) }
@@ -387,7 +393,7 @@ internal fun ShoppingListScreen(
                 ShoppingItems(
                     active = active,
                     purchased = purchased,
-                    loaded = items != null,
+                    loaded = listReady,
                     showPurchased = showPurchased,
                     onPurchasedSectionClick = { showPurchased = !showPurchased },
                     onClearPurchased = viewModel::clearPurchased,
