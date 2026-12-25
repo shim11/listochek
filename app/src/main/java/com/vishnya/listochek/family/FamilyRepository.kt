@@ -5,6 +5,7 @@ internal data class Member(
     val name: String,
     val membershipId: String,
     val owner: Boolean,
+    val invitationId: String? = null,
 )
 
 internal data class Family(
@@ -30,9 +31,24 @@ internal sealed interface FamilyAction {
     data class Remove(val target: Member) : FamilyAction
     data class Transfer(val target: Member) : FamilyAction
     data object Delete : FamilyAction
+    data object Invite : FamilyAction
+    data class Revoke(val target: Member) : FamilyAction
+    data class Preview(val token: String) : FamilyAction
+    data class Accept(val preview: InvitationPreview, val epoch: String) : FamilyAction
 }
 
-internal data class FamilyResult(val state: FamilyState, val stale: Boolean = false)
+internal data class InvitationPreview(val token: String, val name: String, val inviter: String, val count: Int)
+internal data class Invitation(val link: String, val deadline: Long)
+internal enum class InvitationIssue { Expired, Used, Invalid, Full, AlreadyMember, Changed }
+
+internal data class FamilyResult(
+    val state: FamilyState,
+    val stale: Boolean = false,
+    val invitation: Invitation? = null,
+    val preview: InvitationPreview? = null,
+    val issue: InvitationIssue? = null,
+    val joined: Boolean = false,
+)
 
 internal interface FamilyRepository {
     suspend fun execute(uid: String, action: FamilyAction, current: Family?): FamilyResult

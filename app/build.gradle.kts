@@ -17,8 +17,8 @@ android {
         applicationId = "com.vishnya.listochek"
         minSdk = 23
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.8.2"
+        versionCode = 27
+        versionName = "0.8.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -45,6 +45,7 @@ room {
 }
 
 dependencies {
+    implementation("com.google.zxing:core:3.5.3")
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.auth)
     implementation(libs.firebase.functions)

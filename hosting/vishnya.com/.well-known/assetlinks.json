@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.vishnya.listochek",
+      "sha256_cert_fingerprints": [
+        "38:37:B8:76:CF:AE:D7:AD:D7:98:07:3E:1D:C2:9F:13:C1:E0:F3:AA:A8:87:6A:C3:12:53:C0:15:AB:4D:C2:40"
+      ]
+    }
+  }
+]

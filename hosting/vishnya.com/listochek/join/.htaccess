@@ -1,0 +1,6 @@
+RewriteEngine On
+RewriteRule ^[a-f0-9]{64}$ index.html [END]
+Header always set Referrer-Policy "no-referrer"
+Header always set Cache-Control "private, no-store, max-age=0"
+Header always set X-Robots-Tag "noindex, nofollow"
+Header always set Content-Security-Policy "default-src 'none'; script-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"

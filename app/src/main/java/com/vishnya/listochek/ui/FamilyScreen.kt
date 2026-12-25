@@ -46,7 +46,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun FamilyScreen(provider: AuthProvider, repository: FamilyRepository, close: () -> Unit) {
+internal fun FamilyScreen(
+    provider: AuthProvider,
+    repository: FamilyRepository,
+    incoming: IncomingInvitation?,
+    close: () -> Unit,
+) {
     BackHandler(onBack = close)
     val state by provider.state.collectAsStateWithLifecycle()
     Surface(Modifier.fillMaxSize()) {
@@ -63,10 +68,10 @@ internal fun FamilyScreen(provider: AuthProvider, repository: FamilyRepository, 
                 if (session is AuthState.SignedIn) {
                     AccountSummary(session.account)
                     key(session.account.uid) {
-                        Membership(session.account.uid, repository, provider::signOut)
+                        Membership(session.account.uid, repository, provider::signOut, incoming?.previewFor(session))
                     }
                 } else {
-                    Text(stringResource(R.string.family_intro))
+                    Text(stringResource(if (incoming == null) R.string.family_intro else R.string.join_sign_in))
                     val busy = session == AuthState.SigningIn || session == AuthState.SigningOut
                     GoogleButton(enabled = !busy, onClick = provider::signIn)
                     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -77,24 +82,71 @@ internal fun FamilyScreen(provider: AuthProvider, repository: FamilyRepository, 
                 }
             }
         }
+        if (incoming != null && incoming.token == null) {
+            InvitationProblem(R.string.invite_invalid, close)
+        }
     }
 }
 
 @Composable
-private fun Membership(uid: String, repository: FamilyRepository, signOut: () -> Unit) {
+private fun Membership(
+    uid: String,
+    repository: FamilyRepository,
+    signOut: () -> Unit,
+    incoming: FamilyAction.Preview?,
+) {
     val scope = rememberCoroutineScope()
     var result by remember { mutableStateOf(FamilyResult(FamilyState.Loading)) }
     var dialog by remember { mutableStateOf<FamilyAction?>(null) }
-    fun submit(action: FamilyAction) {
-        val previous = result.state
-        if (previous == FamilyState.Loading) return
-        dialog = null
-        result = FamilyResult(FamilyState.Loading)
-        scope.launch {
-            result = repository.execute(uid, action, (previous as? FamilyState.Active)?.family)
+    var paste by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf<InvitationPreview?>(null) }
+    var problem by remember { mutableStateOf<Int?>(null) }
+    var checking by remember { mutableStateOf(false) }
+    suspend fun checkInvitation(action: FamilyAction.Preview) {
+        checking = true
+        val reply = repository.execute(uid, action, null)
+        checking = false
+        when {
+            reply.joined -> result = reply
+            reply.preview != null && result.state is FamilyState.Empty -> preview = reply.preview
+            reply.preview != null -> result = repository.execute(uid, FamilyAction.Get, null)
+            else -> problem = reply.invitationProblem()
         }
     }
-    LaunchedEffect(uid) { result = repository.execute(uid, FamilyAction.Get, null) }
+    fun submit(action: FamilyAction) {
+        val previous = result.state
+        if (previous == FamilyState.Loading || checking) return
+        dialog = null
+        paste = false
+        if (action is FamilyAction.Preview) {
+            scope.launch { checkInvitation(action) }
+            return
+        }
+        preview = null
+        result = FamilyResult(FamilyState.Loading)
+        scope.launch {
+            val reply = repository.execute(uid, action, (previous as? FamilyState.Active)?.family)
+            if (reply.issue != null || (action is FamilyAction.Accept && !reply.joined)) {
+                problem = reply.invitationProblem()
+                result = FamilyResult(previous)
+                if (reply.issue == InvitationIssue.AlreadyMember || reply.issue == InvitationIssue.Changed) {
+                    result = repository.execute(uid, FamilyAction.Get, null)
+                }
+            } else {
+                result = reply
+            }
+        }
+    }
+    LaunchedEffect(uid) {
+        result = repository.execute(uid, FamilyAction.Get, null)
+        if (incoming != null && result.state !is FamilyState.Error && result.state !is FamilyState.Offline) {
+            checkInvitation(incoming)
+        }
+    }
+    if (checking) {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        return
+    }
     if (result.stale) Text(stringResource(R.string.family_changed))
     when (val state = result.state) {
         FamilyState.Loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -103,8 +155,24 @@ private fun Membership(uid: String, repository: FamilyRepository, signOut: () ->
             Button(onClick = { submit(FamilyAction.Create(state.epoch)) }) {
                 Text(stringResource(R.string.family_create))
             }
+            OutlinedButton(onClick = { paste = true }) { Text(stringResource(R.string.join_family)) }
+            if (paste) PasteInvitation({ paste = false }) { submit(FamilyAction.Preview(it)) }
+            preview?.let { details ->
+                ConfirmJoin(details, { preview = null }) { submit(FamilyAction.Accept(details, state.epoch)) }
+            }
         }
         is FamilyState.Active -> {
+            if (state.family.members.size < 10) {
+                Button(onClick = { submit(FamilyAction.Invite) }) { Text(stringResource(R.string.invite)) }
+            } else {
+                Text(stringResource(R.string.invite_full))
+            }
+            result.invitation?.let { invitation ->
+                ShareInvitation(state.family.name, invitation, { result = FamilyResult(state) }) {
+                    result = FamilyResult(state)
+                    dialog = FamilyAction.Revoke(state.family.me)
+                }
+            }
             Roster(state.family) { dialog = it }
             dialog?.let { FamilyDialog(it, state.family, { dialog = null }, ::submit) }
         }
@@ -120,6 +188,7 @@ private fun Membership(uid: String, repository: FamilyRepository, signOut: () ->
             color = MaterialTheme.colorScheme.error,
         )
     }
+    problem?.let { InvitationProblem(it) { problem = null } }
     if (result.state != FamilyState.Loading) {
         TextButton(onClick = { submit(FamilyAction.Get) }) { Text(stringResource(R.string.family_refresh)) }
     }
@@ -146,6 +215,11 @@ private fun Roster(family: Family, edit: ((FamilyAction) -> Unit)?) {
             if (member.owner) Text(stringResource(R.string.family_owner), color = MaterialTheme.colorScheme.primary)
             if (self) Text(stringResource(R.string.family_you))
             if (edit == null) continue
+            if (member.invitationId != null && (family.me.owner || self && family.members.size == 10)) {
+                TextButton(onClick = { edit(FamilyAction.Revoke(member)) }) {
+                    Text(stringResource(R.string.invite_revoke))
+                }
+            }
             if (self) {
                 TextButton(onClick = { edit(FamilyAction.Profile(member.name)) }) {
                     Text(stringResource(R.string.family_profile))
@@ -175,6 +249,7 @@ private fun FamilyDialog(action: FamilyAction, family: Family, dismiss: () -> Un
         is FamilyAction.Remove -> stringResource(R.string.family_remove_title, action.target.name)
         is FamilyAction.Transfer -> stringResource(R.string.family_transfer_title, action.target.name)
         FamilyAction.Delete -> stringResource(R.string.family_delete_title, family.name)
+        is FamilyAction.Revoke -> stringResource(R.string.invite_revoke_title, action.target.name)
         else -> return
     }
     val initial = when (action) {
@@ -215,6 +290,7 @@ private fun FamilyDialog(action: FamilyAction, family: Family, dismiss: () -> Un
                     is FamilyAction.Transfer -> R.string.family_transfer
                     is FamilyAction.Remove -> R.string.family_remove
                     FamilyAction.Delete -> R.string.delete_confirm
+                    is FamilyAction.Revoke -> R.string.invite_revoke
                     else -> R.string.save_item
                 }))
             }

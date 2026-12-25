@@ -1,6 +1,6 @@
 const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
-const { randomUUID } = require("node:crypto");
+const { randomUUID, createHash } = require("node:crypto");
 const { initializeApp } = require("firebase-admin/app");
 const { getFirestore } = require("firebase-admin/firestore");
 
@@ -194,4 +194,165 @@ test("forbidden mutations consume the account quota", async () => {
   for (let i = 0; i < 12; i++) await call(member, close, "PERMISSION_DENIED");
   await call(member, close, "RESOURCE_EXHAUSTED");
   assert.deepEqual((await call(owner, get)).family, family);
+});
+
+const preview = token => ({ action: "preview", token });
+const accept = (token, details, epoch = "") => ({ action: "accept", token, epoch, ...details });
+const invite = (user, family) => call(user, change(family, user, "invite"));
+const revoke = (user, family, member) => change(family, user, "revoke", {
+  target: member.membershipId, inviteId: member.invitation,
+});
+const inviteRef = token => db.doc("invitations/" + createHash("sha256").update(token).digest("hex"));
+
+test("concurrent issuance, minimal preview, expiry and renewal", async () => {
+  const owner = await account();
+  const guest = await account();
+  const { family } = await call(owner, create);
+  const issued = await Promise.all([invite(owner, family), invite(owner, family)]);
+  const { token, remainingMs } = issued[0].invitation;
+  assert.match(token, /^[a-f0-9]{64}$/);
+  assert.equal(issued[1].invitation.token, token);
+  assert.ok(remainingMs > 0 && remainingMs <= 86400000);
+  const ref = inviteRef(token);
+  const doc = await ref.get();
+  assert.equal(doc.get("expiresAt") - doc.get("createdAt"), 86400000);
+  const direct = await fetch("http://" + host + "/v1/projects/" + projectId +
+    "/databases/(default)/documents/" + ref.path, { headers: { Authorization: "Bearer " + owner.token } });
+  assert.equal(direct.status, 403);
+  const details = { name: family.name, inviter: family.members[0].name, memberCount: 1 };
+  assert.deepEqual(await call(guest, preview(token)), { preview: details });
+  const member = db.doc("families/" + family.id + "/members/" + owner.uid);
+  const batch = db.batch();
+  batch.update(ref, { expiresAt: Date.now() - 1 });
+  batch.update(member, { "invitation.expiresAt": Date.now() - 1 });
+  await batch.commit();
+  assert.equal((await call(guest, preview(token))).issue, "expired");
+  assert.equal((await call(guest, accept(token, details))).issue, "expired");
+  const next = await invite(owner, family);
+  assert.notEqual(next.invitation.token, token);
+  assert.equal((await call(owner, revoke(owner, issued[0].family, issued[0].family.members[0]))).stale, true);
+  assert.equal((await call(guest, preview(next.invitation.token))).preview.name, family.name);
+});
+
+test("member invitations, authorization, revoke, transfer, removal and closure", async () => {
+  const [owner, member, other, guest] = await Promise.all(Array.from({ length: 4 }, account));
+  let { family } = await call(owner, create);
+  const target = await seed(family, member);
+  family = (await call(owner, get)).family;
+  await seed(family, other);
+  family = (await call(owner, get)).family;
+  const first = await invite(member, family);
+  const mine = first.family.members.find(m => m.uid === member.uid);
+  const ownerView = (await call(owner, get)).family;
+  assert.equal(ownerView.members.find(m => m.uid === member.uid).invitation, mine.invitation);
+  assert.equal((await call(other, get)).family.members.find(m => m.uid === member.uid).invitation, undefined);
+  await call(other, revoke(other, family, mine), "PERMISSION_DENIED");
+  assert.equal((await call(guest, revoke(owner, family, mine))).stale, true);
+  await call(member, revoke(member, family, mine));
+  assert.equal((await call(guest, preview(first.invitation.token))).issue, "invalid");
+  const second = await invite(member, family);
+  await call(owner, revoke(owner, family, second.family.members.find(m => m.uid === member.uid)));
+  assert.equal((await call(guest, preview(second.invitation.token))).issue, "invalid");
+  const third = await invite(member, family);
+  const own = await invite(owner, family);
+  family = (await call(owner, change(family, owner, "transfer", { target }))).family;
+  assert.ok((await call(guest, preview(third.invitation.token))).preview);
+  assert.ok((await call(guest, preview(own.invitation.token))).preview);
+  await call(owner, revoke(owner, family, third.family.members.find(m => m.uid === member.uid)), "PERMISSION_DENIED");
+  family = (await call(member, change(family, member, "remove", { target: own.family.members.find(m => m.uid === owner.uid).membershipId }))).family;
+  assert.equal((await call(guest, preview(own.invitation.token))).issue, "invalid");
+  await call(member, change(family, member, "delete"));
+  assert.equal((await call(guest, preview(third.invitation.token))).issue, "invalid");
+});
+
+test("one winner, replay after lost response, epoch and existing membership", async () => {
+  const [owner, a, b, existing] = await Promise.all(Array.from({ length: 4 }, account));
+  const { family } = await call(owner, create);
+  const { invitation: { token } } = await invite(owner, family);
+  const { preview: details } = await call(a, preview(token));
+  const request = accept(token, details);
+  const other = await call(existing, create);
+  assert.equal((await call(existing, request)).issue, "alreadyMember");
+  assert.deepEqual(await call(existing, get), other);
+  assert.equal((await call(a, { ...request, epoch: randomUUID() })).issue, "changed");
+  assert.equal((await call(a, { ...request, memberCount: 2 })).issue, "changed");
+  const results = await Promise.all([call(a, request), call(b, request)]);
+  assert.equal(results.filter(r => r.joined).length, 1);
+  assert.equal(results.filter(r => r.issue === "used").length, 1);
+  const winner = results[0].joined ? a : b;
+  assert.equal((await call(winner, request)).joined, true);
+  assert.deepEqual(await call(winner, preview(token)), { joined: true });
+  const roster = (await call(owner, get)).family;
+  assert.equal(roster.revision, 2);
+  assert.equal(roster.memberCount, 2);
+  assert.equal((await inviteRef(token).get()).get("token"), undefined);
+  assert.notEqual((await invite(owner, roster)).invitation.token, token);
+  await call(owner, change(roster, owner, "remove", { target: roster.members.find(m => m.uid === winner.uid).membershipId }));
+  assert.equal((await call(winner, request)).joined, true);
+  assert.equal((await call(winner, get)).family, null);
+});
+
+test("0.8.2 payloads and stale operations with active invitations", async () => {
+  const owner = await account();
+  const guest = await account();
+  const { family } = await call(owner, create);
+  const issued = await invite(owner, family);
+  const token = issued.invitation.token;
+  const oldPreview = (await call(guest, preview(token))).preview;
+  const renamed = await call(owner, change(family, owner, "rename", { name: "Дом" }));
+  assert.equal(renamed.family.name, "Дом");
+  assert.equal((await call(owner, revoke(owner, issued.family, issued.family.members[0]))).stale, true);
+  assert.equal((await call(owner, change(family, owner, "invite"))).stale, true);
+  assert.equal((await call(guest, accept(token, oldPreview))).issue, "changed");
+  const details = (await call(guest, preview(token))).preview;
+  const joined = await call(guest, accept(token, details));
+  assert.equal(joined.family.revision, 3);
+  const legacy = (await call(owner, get)).family;
+  assert.equal(legacy.members.length, 2);
+  assert.equal(legacy.members.find(m => m.uid === guest.uid).role, "member");
+  const repeated = (await call(guest, create)).family;
+  const byUid = (a, b) => a.uid.localeCompare(b.uid);
+  assert.deepEqual(repeated.members.sort(byUid), joined.family.members.sort(byUid));
+  assert.equal(repeated.id, joined.family.id);
+  assert.equal(repeated.revision, joined.family.revision);
+  assert.equal((await call(guest, preview(token))).joined, true);
+});
+
+test("last place and full family", async () => {
+  const owner = await account();
+  let { family } = await call(owner, create);
+  const member = await account();
+  await seed(family, member);
+  for (let i = 0; i < 7; i++) {
+    family = (await call(owner, get)).family;
+    await seed(family, await account());
+  }
+  family = (await call(owner, get)).family;
+  const users = [owner, member];
+  const guests = await Promise.all([account(), account()]);
+  const tokens = await Promise.all(users.map(async user => (await invite(user, family)).invitation.token));
+  const previews = await Promise.all(tokens.map((token, i) => call(guests[i], preview(token))));
+  const results = await Promise.all(tokens.map((token, i) =>
+    call(guests[i], accept(token, previews[i].preview))));
+  assert.equal(results.filter(r => r.joined).length, 1);
+  assert.equal(results.filter(r => r.issue === "full").length, 1);
+  family = (await call(owner, get)).family;
+  assert.equal(family.memberCount, 10);
+  assert.equal((await invite(owner, family)).issue, "full");
+});
+
+test("auth, malformed tokens, guessing and shared quotas", async () => {
+  const user = await account();
+  const token = "a".repeat(64);
+  for (const action of ["invite", "revoke", "preview", "accept"]) {
+    await call(null, { action }, "UNAUTHENTICATED");
+  }
+  for (const bad of ["", "../test", "A".repeat(64), null, 123]) {
+    await call(user, preview(bad), "INVALID_ARGUMENT");
+  }
+  for (let i = 0; i < 55; i++) assert.equal((await call(user, preview(token))).issue, "invalid");
+  await call(user, get, "RESOURCE_EXHAUSTED");
+  const request = accept(token, { name: "Дом", inviter: "Анна", memberCount: 1 });
+  for (let i = 0; i < 12; i++) assert.equal((await call(user, request)).issue, "invalid");
+  await call(user, create, "RESOURCE_EXHAUSTED");
 });

@@ -44,6 +44,7 @@ import com.vishnya.listochek.data.input.SpeechSource
 import com.vishnya.listochek.data.input.VoiceOptions
 
 class MainActivity : ComponentActivity() {
+    private val inbox by viewModels<com.vishnya.listochek.family.InvitationInbox>()
     private val authProvider by lazy { FirebaseAuthProvider(this) }
     private val families by lazy { com.vishnya.listochek.family.FirebaseFamilyRepository(applicationContext) }
 
@@ -85,6 +86,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        receiveInvitation(intent)
         val shoppingList = viewModel
         ContextCompat.registerReceiver(
             this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -93,6 +95,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             ListochekContent(shoppingList)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receiveInvitation(intent)
+    }
+
+    private fun receiveInvitation(intent: Intent) {
+        inbox.receive(intent.action, intent.dataString)
+        if (intent.action == Intent.ACTION_VIEW) intent.data = null
     }
 
     override fun onPause() {
@@ -179,6 +191,7 @@ class MainActivity : ComponentActivity() {
                     model, settings, voiceSettings, voiceOptions, speech,
                     authProvider = provider,
                     families = { families },
+                    inbox = inbox,
                     onMicrophone = ::microphone, onInterruptVoice = ::interruptVoice, onAppSettings = ::openAppSettings,
                 )
             }

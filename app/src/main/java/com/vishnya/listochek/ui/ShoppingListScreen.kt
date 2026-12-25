@@ -51,6 +51,7 @@ import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -108,6 +109,7 @@ internal fun ShoppingListScreen(
     onAppSettings: () -> Unit,
     authProvider: () -> AuthProvider,
     families: () -> com.vishnya.listochek.family.FamilyRepository,
+    inbox: com.vishnya.listochek.family.InvitationInbox,
 ) {
     var showFamily by rememberSaveable { mutableStateOf(false) }
     val historyOpen by viewModel.historyOpen.collectAsStateWithLifecycle()
@@ -184,6 +186,13 @@ internal fun ShoppingListScreen(
         viewModel.finishNotice(current, result == SnackbarResult.ActionPerformed)
     }
 
+    val incoming = inbox.pending
+    if (incoming != null) {
+        key(incoming) {
+            FamilyScreen(authProvider(), families(), incoming, inbox::clear)
+        }
+        return
+    }
     Box(Modifier.fillMaxSize()) {
         Scaffold(
             modifier = Modifier.imePadding().then(
@@ -415,7 +424,7 @@ internal fun ShoppingListScreen(
         }
         when {
             historyOpen -> PurchaseHistoryScreen(viewModel, settings)
-            showFamily -> FamilyScreen(authProvider(), families()) { showFamily = false }
+            showFamily -> FamilyScreen(authProvider(), families(), null) { showFamily = false }
             showAppearance -> AppearanceScreen(settings) { showAppearance = false }
             showVoiceSettings && voiceOptions != null -> VoiceSettingsScreen(
                 voiceSettings, voiceOptions, settingsScope, viewModel,
