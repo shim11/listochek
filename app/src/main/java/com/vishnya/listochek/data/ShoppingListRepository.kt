@@ -11,6 +11,7 @@ import com.vishnya.listochek.data.local.ProductSetAlias
 import com.vishnya.listochek.data.local.ProductSetItem
 import com.vishnya.listochek.data.local.ProductSetTemplate
 import androidx.room.withTransaction
+import com.vishnya.listochek.data.sync.capture
 import com.vishnya.listochek.data.catalog.AliasProblem
 import com.vishnya.listochek.data.catalog.AliasValidation
 import com.vishnya.listochek.data.catalog.CatalogEdits
@@ -198,16 +199,27 @@ internal class ShoppingListRepository(
         emitAll(updates.map { database.withTransaction { catalog() } })
     }.flowOn(Dispatchers.IO)
 
-    private suspend fun catalog() = CatalogSnapshot(
+    internal suspend fun catalog() = CatalogSnapshot(
         database.builtinCatalog.value, settings, catalogDao.products(), catalogDao.categories(),
         catalogDao.aliases(), catalogDao.preferences(),
     )
 
+    private suspend fun <T> changeItems(block: suspend () -> T): T = database.withTransaction {
+        val store = database.syncStore()
+        val profile = store.profile() ?: return@withTransaction block()
+        check(database.syncScope() == profile.scope)
+        val before = dao.itemsToClear(false)
+        val result = block()
+        check(database.syncScope() == profile.scope)
+        store.capture(profile, catalog(), before, dao.itemsToClear(false))
+        result
+    }
+
     private suspend fun initialize() = initialization.withLock {
         if (initialized) return@withLock
-        database.withTransaction {
+        changeItems {
             val unlinked = dao.unlinkedItems()
-            if (unlinked.isEmpty()) return@withTransaction
+            if (unlinked.isEmpty()) return@changeItems
             val catalog = catalog()
             val customIds = mutableMapOf<String, String>()
             val seededNames = mutableSetOf<String>()
@@ -293,7 +305,7 @@ internal class ShoppingListRepository(
         require(additions.isNotEmpty())
         initialize()
         return try {
-            database.withTransaction {
+            changeItems {
                 val catalog = catalog()
                 val templates = if (additions.any { it.sourceSet != null || it.voiceCorrection != null }) sets.all()
                     else emptyList()
@@ -366,10 +378,10 @@ internal class ShoppingListRepository(
                             !assigned.add(decision.target.existingId to decision.target.draftIndex)
                     }
                 }
-                if (needsReview) return@withTransaction PurchaseGroupResult.DuplicateReview(candidates)
+                if (needsReview) return@changeItems PurchaseGroupResult.DuplicateReview(candidates)
 
                 val planned = planPurchases(merged, originalRows)
-                    ?: return@withTransaction PurchaseGroupResult.DuplicateReview(candidates)
+                    ?: return@changeItems PurchaseGroupResult.DuplicateReview(candidates)
                 val firstActive = originalRows.firstOrNull { !it.isPurchased }
                 val now = clock()
                 var sortKey = (dao.firstSortKey() ?: 0L) - planned.size
@@ -560,7 +572,7 @@ internal class ShoppingListRepository(
         }
     }
 
-    suspend fun undoPurchases(saved: PurchaseGroupResult.Saved): PurchaseUndoResult = database.withTransaction {
+    suspend fun undoPurchases(saved: PurchaseGroupResult.Saved): PurchaseUndoResult = changeItems {
         val currentRows = dao.itemsToClear(purchasedOnly = false)
         val rowsById = currentRows.associateBy { it.id }
         val eligible = saved.changes.filter { rowsById[it.after.id] == it.after }.toMutableList()
@@ -646,8 +658,8 @@ internal class ShoppingListRepository(
         require(name.isNotEmpty())
         val key = itemNameKey(name)
         initialize()
-        return database.withTransaction {
-            val current = dao.findById(id) ?: return@withTransaction ItemWriteResult.Missing
+        return changeItems {
+            val current = dao.findById(id) ?: return@changeItems ItemWriteResult.Missing
             val catalog = catalog()
             val sameName = key == current.nameKey
             val existingId = if (sameName) current.productId else catalog.resolve(name)
@@ -660,7 +672,7 @@ internal class ShoppingListRepository(
             // Разрешаем менять детали у сохранённых миграцией строк с одинаковой идентичностью.
             if (rename || !sameProduct && !sameName) {
                 dao.matchingItems(existingId, key, current.sourceSetId).firstOrNull { it.id != id }?.let {
-                    return@withTransaction ItemWriteResult.Duplicate(it.toItem())
+                    return@changeItems ItemWriteResult.Duplicate(it.toItem())
                 }
             }
             val promotion = if (sameProduct && !sameName) catalog.aliasPromotion(resolvedId, name) else null
@@ -677,7 +689,7 @@ internal class ShoppingListRepository(
                         aliases.add(alias)
                         stagedKeys.add(itemNameKey(alias))
                     }
-                    is AliasValidation.Invalid -> return@withTransaction ItemWriteResult.InvalidAlias(alias, validation.problem)
+                    is AliasValidation.Invalid -> return@changeItems ItemWriteResult.InvalidAlias(alias, validation.problem)
                 }
             }
             val productId = resolvedId ?: newProduct(name)
@@ -741,9 +753,9 @@ internal class ShoppingListRepository(
 
     suspend fun setPurchased(id: String, purchased: Boolean): Boolean {
         initialize()
-        return database.withTransaction {
-            val row = dao.findById(id) ?: return@withTransaction false
-            if (row.isPurchased == purchased) return@withTransaction false
+        return changeItems {
+            val row = dao.findById(id) ?: return@changeItems false
+            if (row.isPurchased == purchased) return@changeItems false
             val now = clock()
             // Ссылка обозначает только покупку текущего цикла. Обычное повторное
             // добавление разрывает её, а снятие галочки отменяет именно эту покупку.
@@ -760,12 +772,12 @@ internal class ShoppingListRepository(
         }
     }
 
-    suspend fun deletePurchase(id: String) = database.withTransaction {
+    suspend fun deletePurchase(id: String) = changeItems {
         dao.unlinkPurchase(id)
         history.delete(id)
     }
 
-    suspend fun deletePurchasePeriod(start: Long, end: Long) = database.withTransaction {
+    suspend fun deletePurchasePeriod(start: Long, end: Long) = changeItems {
         dao.unlinkPurchases(start, end)
         history.deletePeriod(start, end)
     }
@@ -783,16 +795,16 @@ internal class ShoppingListRepository(
             time, null, null, time, time,
         )
 
-    suspend fun deleteItem(id: String): DeletedShoppingItem? = database.withTransaction {
-        val current = dao.findById(id) ?: return@withTransaction null
+    suspend fun deleteItem(id: String): DeletedShoppingItem? = changeItems {
+        val current = dao.findById(id) ?: return@changeItems null
         dao.delete(id)
         captureDeletion(current)
     }
 
     suspend fun catalogDeletion(productId: String): CatalogDeletion? {
         initialize()
-        return database.withTransaction {
-            val product = catalogDao.findProduct(productId) ?: return@withTransaction null
+        return changeItems {
+            val product = catalogDao.findProduct(productId) ?: return@changeItems null
             val name = catalog().preferredUserName(productId) ?: product.name
             val linked = dao.itemsForProduct(productId)
             CatalogDeletion(productId, name, linked.any { !it.isPurchased }, linked.any { it.isPurchased },
@@ -802,9 +814,9 @@ internal class ShoppingListRepository(
 
     suspend fun deleteCatalogProduct(productId: String): Boolean {
         initialize()
-        return database.withTransaction {
+        return changeItems {
             if (catalogDao.findProduct(productId) == null || sets.usingProduct(productId).isNotEmpty()) {
-                return@withTransaction false
+                return@changeItems false
             }
             dao.deleteForProduct(productId)
             catalogDao.deleteAliases(productId)
@@ -817,9 +829,9 @@ internal class ShoppingListRepository(
 
     suspend fun clearPurchased(): List<DeletedShoppingItem> {
         initialize()
-        return database.withTransaction {
+        return changeItems {
             val rows = dao.itemsToClear(purchasedOnly = true)
-            if (rows.isEmpty()) return@withTransaction emptyList()
+            if (rows.isEmpty()) return@changeItems emptyList()
             dao.clearItems(purchasedOnly = true)
             rows.map { captureDeletion(it) }
         }
@@ -827,11 +839,11 @@ internal class ShoppingListRepository(
 
     suspend fun startNewSheet(confirmedActiveCount: Int? = null): NewSheetResult {
         initialize()
-        return database.withTransaction {
+        return changeItems {
             val rows = dao.itemsToClear(purchasedOnly = false)
             val activeCount = rows.count { !it.isPurchased }
             if (activeCount > 0 && activeCount != confirmedActiveCount) {
-                return@withTransaction NewSheetResult.ConfirmationRequired(activeCount)
+                return@changeItems NewSheetResult.ConfirmationRequired(activeCount)
             }
             if (rows.isNotEmpty()) dao.clearItems(purchasedOnly = false)
             NewSheetResult.Cleared(rows.map { DeletedShoppingItem(it, emptySet()) })
@@ -854,7 +866,7 @@ internal class ShoppingListRepository(
         }
     }
 
-    suspend fun restoreItems(deleted: List<DeletedShoppingItem>): RestoreItemsResult = database.withTransaction {
+    suspend fun restoreItems(deleted: List<DeletedShoppingItem>): RestoreItemsResult = changeItems {
         var firstDuplicate: ShoppingItem? = null
         // Проверяем конфликты до вставки, чтобы сохранить дубли, уже существовавшие в старой базе.
         val eligible = deleted.mapNotNull { (row, existingNamesakes) ->
@@ -880,11 +892,11 @@ internal class ShoppingListRepository(
         RestoreItemsResult(eligible.size, firstDuplicate)
     }
 
-    suspend fun moveItem(id: String, targetId: String): Boolean = database.withTransaction {
+    suspend fun moveItem(id: String, targetId: String): Boolean = changeItems {
         val active = dao.activeItems()
         val from = active.indexOfFirst { it.id == id }
         val to = active.indexOfFirst { it.id == targetId }
-        if (from < 0 || to < 0 || from == to) return@withTransaction false
+        if (from < 0 || to < 0 || from == to) return@changeItems false
 
         // Меняем порядок только среди активных строк. Купленные сохраняют свои позиции.
         val reordered = active.toMutableList()

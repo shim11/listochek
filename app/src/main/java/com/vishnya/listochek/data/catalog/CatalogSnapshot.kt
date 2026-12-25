@@ -36,6 +36,7 @@ internal class CatalogSnapshot(
     preferences: List<ProductPreference>,
 ) {
     private val builtins = builtin.products.associateBy { it.id }
+    fun isBuiltin(id: String) = id in builtins
     private val usersById = users.associateBy { it.id }
     private val usersByName = users.associateBy { itemNameKey(it.name) }
     private val aliasesByProduct = aliases.groupBy { it.productId }

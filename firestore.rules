@@ -1,6 +1,20 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function active(familyId) {
+      let uid = request.auth.uid;
+      let user = get(/databases/$(database)/documents/users/$(uid)).data;
+      let member = get(/databases/$(database)/documents/families/$(familyId)/members/$(uid)).data;
+      let family = get(/databases/$(database)/documents/families/$(familyId)).data;
+      return user.familyId == familyId && member.uid == uid &&
+        member.membershipId == user.membershipId && family.status == 'active' && family.protocolVersion == 1;
+    }
+    match /families/{familyId}/items/{itemId} {
+      allow get, list: if request.auth != null && active(familyId);
+    }
+    match /families/{familyId}/sync/list {
+      allow get: if request.auth != null && active(familyId);
+    }
     match /{document=**} {
       allow read, write: if false;
     }

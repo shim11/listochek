@@ -411,6 +411,7 @@ internal object RussianPurchaseGrammar {
         "шт." to "штуке штукой штуками",
     )
     private val voiceUnits = units + extraUnits.flatMap { (unit, forms) -> forms.split(' ').map { it to unit } }
+    fun canonicalUnit(value: String): String = voiceUnits[value.removeSuffix(".")] ?: value
     private val voiceSingular = ("зубч зубчик гол головка головку кор коробка коробку пак кочан " +
         "рул рулон тюб тюбик плит плитка плитку банк литру килограмму грамму").split(' ').toSet()
     private val dozen = setOf("десяток", "десятка", "десятков", "десятки", "десятку")

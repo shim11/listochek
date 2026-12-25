@@ -88,7 +88,7 @@ internal data class Appearance(
 )
 internal val LocalAppearance = staticCompositionLocalOf { Appearance() }
 
-private val Context.store by preferencesDataStore("appearance")
+internal val Context.store by preferencesDataStore("appearance")
 private val paletteKey = stringPreferencesKey("palette")
 private val sizeKey = stringPreferencesKey("list_size")
 private val shoppingKey = booleanPreferencesKey("shopping_mode")

@@ -17,8 +17,8 @@ android {
         applicationId = "com.vishnya.listochek"
         minSdk = 23
         targetSdk = 36
-        versionCode = 27
-        versionName = "0.8.3"
+        versionCode = 28
+        versionName = "0.8.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -62,6 +62,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel)
     implementation(libs.androidx.room.runtime)
+    compileOnly("androidx.work:work-runtime:2.7.0") { isTransitive = false }
     implementation(libs.kotlinx.coroutines.android)
     ksp(libs.androidx.room.compiler)
 

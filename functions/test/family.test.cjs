@@ -21,10 +21,10 @@ async function account() {
   return { uid, token };
 }
 
-async function call(user, data, error) {
+async function call(user, data, error, endpoint = "family") {
   const headers = { "Content-Type": "application/json" };
   if (user) headers.Authorization = "Bearer " + user.token;
-  const response = await fetch("http://127.0.0.1:5001/demo-listochek/me-west1/family", {
+  const response = await fetch("http://127.0.0.1:5001/demo-listochek/me-west1/" + endpoint, {
     method: "POST", headers, body: JSON.stringify({ data }),
   });
   const body = await response.json();
@@ -355,4 +355,144 @@ test("auth, malformed tokens, guessing and shared quotas", async () => {
   const request = accept(token, { name: "Дом", inviter: "Анна", memberCount: 1 });
   for (let i = 0; i < 12; i++) assert.equal((await call(user, request)).issue, "invalid");
   await call(user, create, "RESOURCE_EXHAUSTED");
+});
+function item(name, values = {}) {
+  return {id: randomUUID(), name, key: "name:"+name.toLowerCase(), productId:null, categoryId:"other",
+    categoryName:"Другое", setId:null, setName:null, ingredientId:null, purchased:false,
+    order:0, quantity:null, unit:null, note:null, ...values};
+}
+function operation(type, data) {
+  return {type, base:0, operationId:randomUUID(), ...data};
+}
+async function setupSync() {
+  const [owner, guest] = await Promise.all([account(), account()]);
+  const {family} = await call(owner, create);
+  const guestId = await seed(family, guest);
+  const request = (user, membershipId) => (operations, error, extra) => call(user,
+    {protocol:1, familyId:family.id, membershipId, operations, ...extra}, error, "familySync");
+  return {owner, guest, family, send:request(owner, family.members[0].membershipId), join:request(guest, guestId)};
+}
+
+test("sync: competing imports, lost reply, empty list and independent rows", async () => {
+  const {send, join, family} = await setupSync();
+  const milk = item("Молоко", {quantity:"2", unit:"л", purchased:true});
+  const potato = item("Картофель", {productId:"b0001",key:"builtin:b0001", quantity:"1", unit:"кг"});
+  const a = operation("import", {items:[milk, potato]});
+  const b = operation("import", {items:[
+    item("Молоко", {quantity:"1000",unit:"мл",note:"свежее"}),
+    item("Картошка", {productId:"b0001",key:"builtin:b0001",quantity:"3000",unit:"г"}),
+    item("Яйца", {quantity:"10", unit:"шт."}), item("Яйца",{quantity:"1",unit:"уп."}),
+    item("Молоко", {note:"кислое"}), item("Молоко 2%", {order:1}),
+    item("Молоко",{setId:"a",ingredientId:"1"}), item("Молоко",{setId:"a",ingredientId:"2"}),
+  ]});
+  await Promise.all([send([a]), join([b])]);
+  const result = await send([a]);
+  assert.equal(result.revision, 2);
+  assert.deepEqual((await join([b])).items,result.items);
+  assert.deepEqual(await send([a]),result);
+  assert.equal(result.items.length,8);
+  const merged = result.items.find(row => row.note === "свежее");
+  assert.ok(["2","2000"].includes(merged.quantity));
+  assert.equal(merged.purchased,false);
+  assert.equal(result.items.find(row => row.key === "builtin:b0001").quantity,"3000");
+  assert.ok(result.items.every(row => !row.eventId));
+  const clear = result.items.map(({id}) => operation("delete",{id}));
+  assert.equal((await send(clear)).items.length,0);
+  assert.equal((await join([b])).items.length,0);
+  assert.equal((await db.doc("families/"+family.id+"/sync/list").get()).get("initialized"),true);
+});
+
+test("sync: atomic patches, duplicate events, stale edits and explicit re-add", async () => {
+  const {send,join} = await setupSync();
+  const empty = operation("import",{items:[]});
+  assert.equal((await join([empty])).revision,1);
+  const row = item("Чай");
+  const add = operation("add",{items:[row]});
+  const patch = fields => operation("patch",{id:row.id,fields});
+  await send([add]);
+  await Promise.all([join([patch({quantity:"2"})]),send([patch({purchased:true})])]);
+  const bought = (await send([patch({order:10})])).items[0];
+  assert.equal(bought.quantity,"2");
+  assert.ok(bought.eventId);
+  assert.equal((await join([patch({purchased:true})])).items[0].eventId,bought.eventId);
+  const latest = await send([patch({quantity:"1"}),patch({quantity:"3",purchased:false})]);
+  assert.equal(latest.items[0].quantity,"3");
+  assert.equal(latest.items[0].eventId,null);
+  assert.equal(latest.items[0].order,10);
+  const remove = operation("delete",{id:row.id});
+  await send([remove]);
+  assert.equal((await join([patch({note:"старое"})])).items.length,0);
+  assert.equal((await send([add])).items.length,0);
+  assert.equal((await send([operation("add",{items:[row]})])).items.length,0);
+  assert.equal((await join([operation("add",{items:[item("Чай")]})])).items.length,1);
+});
+
+test("sync: order, competing additions, missing amounts and incompatible notes", async () => {
+  const {send,join} = await setupSync();
+  const initial = operation("import",{items:[item("Хлеб",{order:4}),item("Сыр",{order:6})]});
+  await send([initial]);
+  const extra = operation("import",{items:[item("Мука",{order:2}),item("Чай",{order:1})]});
+  assert.deepEqual((await join([extra])).items.map(x=>x.name),["Чай","Мука","Хлеб","Сыр"]);
+  const add = (name, fields) => operation("add",{items:[item(name,fields)]});
+  await Promise.all([send([add("Мука",{quantity:"1/3",unit:"кг"})]), join([add("Мука",{quantity:"500",unit:"г"})])]);
+  const result = await send([add("Мука",{unit:"г"}),add("Мука",{quantity:"5"}),
+    add("Чай",{note:"зелёный"}),add("Чай",{note:"чёрный"})]);
+  assert.equal(result.items.length,6);
+  assert.equal(result.items.find(x=>x.name==="Мука" && x.unit).quantity,"500");
+  assert.equal(result.items.filter(x=>x.name==="Чай").length,2);
+});
+
+test("sync: capacity rolls back the batch and preserves replay protection", async () => {
+  const {family,send} = await setupSync();
+  const row = item("Чай");
+  const imported = operation("import",{items:[row]});
+  await send([imported]);
+  const state = db.doc("families/"+family.id+"/sync/list");
+  await state.update({receipts:1023});
+  const first = operation("patch",{id:row.id,fields:{quantity:"3"}});
+  const remove = operation("delete",{id:row.id});
+  await send([first,remove],"FAILED_PRECONDITION");
+  assert.equal((await send([imported])).items[0].quantity,null);
+  await send([first]);
+  await send([remove],"FAILED_PRECONDITION");
+  assert.equal((await send([first])).items[0].quantity,"3");
+  await state.update({receipts:2,retired:512});
+  await send([remove],"FAILED_PRECONDITION");
+  assert.equal((await send([imported])).items.length,1);
+});
+
+test("sync: membership, validation, quotas and Firestore boundaries", async () => {
+  const {send, join, owner, guest, family} = await setupSync();
+  const op = operation("import",{items:[item("Чай")]});
+  await call(null,{},"UNAUTHENTICATED","familySync");
+  await send([op],"INVALID_ARGUMENT",{uid:guest.uid});
+  await send([op],"PERMISSION_DENIED",{membershipId:randomUUID()});
+  await send([op],"PERMISSION_DENIED",{familyId:"z".repeat(20)});
+  await send([op,op],"INVALID_ARGUMENT");
+  await send([operation("import",{items:Array.from({length:201},()=>item("Чай"))})],"INVALID_ARGUMENT");
+  await send([operation("import",{items:[item("Чай",{quantity:"-1"})]})],"INVALID_ARGUMENT");
+  await send([op]);
+  await send([{...op,items:[]}],"INVALID_ARGUMENT");
+  const path = "families/"+family.id;
+  const read = async (user, suffix, status, method = "GET", data) => {
+    const response = await fetch("http://"+host+"/v1/projects/"+projectId+"/databases/(default)/documents"+suffix,{
+      method, headers:{Authorization:"Bearer "+user.token,"Content-Type":"application/json"}, body:data && JSON.stringify(data),
+    });
+    assert.equal(response.status,status,await response.text());
+  };
+  await read(guest,"/"+path+"/items",200);
+  await read(guest,"/"+path+"/sync/list",200);
+  await read(owner,"/"+path+"/items/"+op.items[0].id,403,"PATCH",{fields:{}});
+  for (const secret of ["receipts","retired","members"]) await read(owner,"/"+path+"/"+secret,403);
+  await read(owner,"/invitations",403);
+  await read(owner,"/syncQuotas",403);
+  await read(owner,":runQuery",403,"POST",{structuredQuery:{from:[{collectionId:"items",allDescendants:true}]}});
+  const outsider = await account();
+  await read(outsider,"/"+path+"/items",403);
+  const current = (await call(owner,get)).family;
+  await call(owner,change(current,owner,"remove",{target:current.members.find(m=>m.uid===guest.uid).membershipId}));
+  await join([op],"PERMISSION_DENIED");
+  await read(guest,"/"+path+"/items",403);
+  await db.doc("syncQuotas/"+owner.uid).set({attempts:Array(30).fill(Date.now())});
+  await send([op],"RESOURCE_EXHAUSTED");
 });

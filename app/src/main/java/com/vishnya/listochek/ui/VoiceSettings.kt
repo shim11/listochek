@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
-private val Context.voiceStore by preferencesDataStore("voice")
+internal val Context.voiceStore by preferencesDataStore("voice")
 private val languageKey = stringPreferencesKey("language")
 private val additionKey = stringPreferencesKey("addition")
 private val methodKey = stringPreferencesKey("method")

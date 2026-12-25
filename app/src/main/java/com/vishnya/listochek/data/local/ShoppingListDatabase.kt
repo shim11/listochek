@@ -8,30 +8,56 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.vishnya.listochek.data.catalog.BuiltinCatalog
 import com.vishnya.listochek.data.itemNameKey
+import com.vishnya.listochek.data.sync.Pending
+import com.vishnya.listochek.data.sync.Profile
+import com.vishnya.listochek.data.sync.Scope
+import com.vishnya.listochek.data.sync.SyncStore
 
 @Database(
     entities = [
         ShoppingItemEntity::class, UserProduct::class, UserCategory::class,
         UserAlias::class, ProductPreference::class, VoiceCorrection::class,
         ProductSet::class, ProductSetItem::class, ProductSetAlias::class, PurchaseHistoryEntity::class,
+        Profile::class, Pending::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = true,
 )
 internal abstract class ShoppingListDatabase : RoomDatabase() {
     abstract fun shoppingItemDao(): ShoppingItemDao
+    abstract fun syncStore(): SyncStore
     abstract fun userCatalogDao(): UserCatalogDao
     abstract fun voiceCorrectionDao(): VoiceCorrectionDao
     abstract fun productSetDao(): ProductSetDao
     abstract fun purchaseHistoryDao(): PurchaseHistoryDao
     internal lateinit var builtinCatalog: Lazy<BuiltinCatalog>
+    internal var syncScope: () -> Scope? = { null }
 
     companion object {
         fun open(context: Context, name: String = "listochek.db"): ShoppingListDatabase {
             return Room.databaseBuilder(context.applicationContext, ShoppingListDatabase::class.java, name)
-                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6)
+                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6, migration6To7)
                 .build()
                 .apply { builtinCatalog = lazy { BuiltinCatalog.load(context.applicationContext.assets) } }
+        }
+
+        internal val migration6To7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE sync_profile (
+                        uid TEXT NOT NULL, familyId TEXT NOT NULL, membershipId TEXT NOT NULL,
+                        importId TEXT NOT NULL, revision INTEGER NOT NULL, ready INTEGER NOT NULL,
+                        slot INTEGER NOT NULL PRIMARY KEY
+                    )
+                """.trimIndent())
+                db.execSQL("""
+                    CREATE TABLE sync_outbox (
+                        operationId TEXT NOT NULL PRIMARY KEY, uid TEXT NOT NULL, familyId TEXT NOT NULL,
+                        membershipId TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL,
+                        retryAt INTEGER NOT NULL, lease TEXT, leaseUntil INTEGER NOT NULL, failure TEXT
+                    )
+                """.trimIndent())
+            }
         }
 
         internal val migration5To6 = object : Migration(5, 6) {
