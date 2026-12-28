@@ -103,6 +103,23 @@ internal fun ShoppingItems(
     val edge = with(density) { 56.dp.toPx() }
     val maxSpeed = with(density) { 840.dp.toPx() }
     val draggedId = drag?.id
+    // При вставке сверху LazyColumn удерживает старый ключ. Проверяем положение
+    // до измерения новых строк и меняем якорь только для новых UUID.
+    var previousIds by remember { mutableStateOf<Set<String>?>(null) }
+    val ids = remember(active, purchased) { (active + purchased).mapTo(mutableSetOf()) { it.id } }
+    val previous = previousIds
+    val atStart by remember {
+        androidx.compose.runtime.derivedStateOf {
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+        }
+    }
+    androidx.compose.runtime.SideEffect {
+        if (loaded && showDragHandles && previous != null && atStart && !listState.isScrollInProgress &&
+            movingId == null && reveal == null && active.any { it.id !in previous }) {
+            listState.requestScrollToItem(0)
+        }
+        previousIds = ids.takeIf { loaded }
+    }
     val firstId = ordered.firstOrNull()?.id
     val revealed = loaded && reveal?.let { firstId == it.id && ordered.take(it.rows.size) == it.rows } == true
     LaunchedEffect(reveal, revealed) {

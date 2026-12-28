@@ -13,6 +13,7 @@ internal data class Family(
     val revision: Long,
     val members: List<Member>,
     val me: Member,
+    val id: String = "",
 )
 
 internal sealed interface FamilyState {
@@ -31,6 +32,7 @@ internal sealed interface FamilyAction {
     data class Remove(val target: Member) : FamilyAction
     data class Transfer(val target: Member) : FamilyAction
     data object Delete : FamilyAction
+    data object Leave : FamilyAction
     data object Invite : FamilyAction
     data class Revoke(val target: Member) : FamilyAction
     data class Preview(val token: String) : FamilyAction

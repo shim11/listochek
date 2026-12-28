@@ -1,0 +1,12 @@
+<resources>
+    <string name="default_web_client_id" translatable="false">demo</string>
+    <string name="app_name">Листочек DEMO</string>
+    <string name="family_intro">Тестовая семья в Firebase Emulator Suite</string>
+    <string name="family_sign_in">Войти как тестовый участник</string>
+    <string name="family_storage">Тестовый обмен покупками через эмуляторы</string>
+    <string name="family_account">Тестовый аккаунт</string>
+    <string name="join_sign_in">Войдите как тестовый участник</string>
+    <string name="join_local">После вступления приложение сохранит копию и объединит ваш список с семейным.</string>
+    <string name="family_sign_in_error">Не удалось войти в тестовый аккаунт. Проверьте подключение к тестовому серверу и попробуйте снова.</string>
+    <string name="family_network_error">Проверьте подключение к тестовому серверу и попробуйте снова.</string>
+</resources>

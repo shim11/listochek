@@ -195,6 +195,12 @@ internal fun PurchaseHistoryScreen(model: ShoppingListViewModel, settings: Appea
                 val details by remember(expanded, detailsPage) {
                     expanded?.let { model.historyPurchases(it, HISTORY_PAGE + 1, detailsPage * HISTORY_PAGE) } ?: kotlinx.coroutines.flow.flowOf(emptyList())
                 }.collectAsStateWithLifecycle(initialValue = null)
+                if (model.sync != null) {
+                    LaunchedEffect(dates, groups, details) {
+                        model.sync.logUi("ui_history",
+                            "rows=${if (byProduct) groups?.size else dates?.size} details=${details?.size}")
+                    }
+                }
                 val localDates = remember(dates) {
                     dates.orEmpty().take(HISTORY_PAGE).groupBy { localMidnight(it.purchasedAt) }
                 }
@@ -383,10 +389,10 @@ internal fun PurchaseHistoryScreen(model: ShoppingListViewModel, settings: Appea
             },
         )
     }
-    if (error || localError != 0) {
+    if (error != null || localError != 0) {
         val dismiss = { localError = 0; model.clearHistoryDialog() }
         AlertDialog(onDismissRequest = dismiss,
-            text = { Text(stringResource(if (localError == 0) R.string.history_changed else localError)) },
+            text = { Text(stringResource(error ?: localError)) },
             confirmButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.history_back)) } })
     }
 }

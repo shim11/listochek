@@ -22,9 +22,17 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import java.io.IOException
 import kotlinx.coroutines.launch
 import androidx.compose.material3.Checkbox
@@ -96,6 +104,56 @@ import com.vishnya.listochek.data.input.SpeechState
 import com.vishnya.listochek.auth.AuthProvider
 import com.vishnya.listochek.data.input.VoiceOptions
 
+@Composable
+internal fun ModeBar(
+    shopping: Boolean,
+    hasCloud: Boolean,
+    onSelect: (Boolean) -> Unit,
+    actions: @Composable () -> Unit,
+) {
+    val labels = listOf(stringResource(R.string.mode_home), stringResource(R.string.mode_shopping))
+    val style = MaterialTheme.typography.labelLarge
+    val measure = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val colors = MaterialTheme.colorScheme
+    val widths = labels.map {
+        with(density) { measure.measure(it, style, maxLines = 1, softWrap = false).size.width.toDp() + 2.dp }
+            .coerceAtLeast(48.dp)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val reserved = if (hasCloud) 144.dp else 96.dp
+        val required = widths[0] + widths[1]
+        val stacked = maxWidth - reserved < required
+        val available = if (stacked) maxWidth else maxWidth - reserved
+        val extra = (available - required).coerceAtLeast(0.dp) / 2
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(Modifier.width(available).heightIn(min = 56.dp).selectableGroup(),
+                verticalAlignment = Alignment.CenterVertically) {
+                labels.forEachIndexed { index, label ->
+                    val selected = shopping == (index == 1)
+                    val shape = if (index == 0) RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp)
+                        else RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp)
+                    Box(
+                        Modifier.width(widths[index] + extra).heightIn(min = 48.dp)
+                            .clip(shape).background(if (selected) colors.secondaryContainer else Color.Transparent)
+                            .border(1.dp, colors.outline, shape)
+                            .selectable(selected, role = Role.RadioButton) { if (!selected) onSelect(index == 1) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(label, style = style, maxLines = 1, softWrap = false, textAlign = TextAlign.Center,
+                            color = if (selected) colors.onSecondaryContainer else colors.onSurface)
+                    }
+                }
+            }
+            actions()
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ShoppingListScreen(
@@ -122,6 +180,11 @@ internal fun ShoppingListScreen(
     val recording = speech.active
     val addMode = voiceOptions?.addition ?: AdditionMode.Hybrid
     val items by viewModel.items.collectAsStateWithLifecycle()
+    if (viewModel.sync != null && !historyOpen) {
+        LaunchedEffect(items) {
+            viewModel.sync.logUi("ui_list", "count=${items?.size ?: 0}")
+        }
+    }
     val draft by viewModel.draft.collectAsStateWithLifecycle()
     val notice by viewModel.notice.collectAsStateWithLifecycle()
     val editor by viewModel.editor.collectAsStateWithLifecycle()
@@ -206,43 +269,38 @@ internal fun ShoppingListScreen(
                     .padding(contentPadding)
                     .padding(horizontal = 16.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SingleChoiceSegmentedButtonRow(Modifier.weight(1f).padding(end = 4.dp)) {
-                        listOf(R.string.mode_home, R.string.mode_shopping).forEachIndexed { index, label ->
-                            val selected = shopping == (index == 1)
-                            SegmentedButton(
-                                selected = selected,
-                                onClick = {
-                                    if (!selected) settingsScope.launch {
-                                        try {
-                                            settings.selectShoppingMode(index == 1)
-                                        } catch (_: IOException) {
-                                            snackbar.showSnackbar(resources.getString(R.string.save_error))
-                                        }
-                                    }
-                                },
-                                shape = SegmentedButtonDefaults.itemShape(index, 2),
-                                icon = {},
-                                label = { Text(stringResource(label)) },
-                            )
+                val cloud = viewModel.sync?.cloud?.collectAsStateWithLifecycle()?.value
+                ModeBar(shopping, cloud != null, onSelect = { next ->
+                    settingsScope.launch {
+                        try {
+                            settings.selectShoppingMode(next)
+                        } catch (_: IOException) {
+                            snackbar.showSnackbar(resources.getString(R.string.save_error))
                         }
                     }
+                }) {
+                    viewModel.sync?.let { SyncCloud(it) }
                     val newSheetLabel = stringResource(R.string.new_sheet)
                     TooltipBox(
                         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
                         tooltip = { PlainTooltip { Text(newSheetLabel) } },
                         state = rememberTooltipState(),
                     ) {
-                        IconButton(onClick = viewModel::startNewSheet, enabled = !listActionBusy && items.orEmpty().isNotEmpty()) {
-                            ShoppingListIcon(ListIcon.NoteAdd, newSheetLabel)
+                        IconButton(
+                            onClick = viewModel::startNewSheet,
+                            enabled = !listActionBusy && items.orEmpty().isNotEmpty(),
+                            modifier = Modifier.semantics { contentDescription = newSheetLabel },
+                        ) {
+                            ShoppingListIcon(ListIcon.NoteAdd)
                         }
                     }
                     Box {
-                        IconButton(onClick = { showMenu = true }) {
-                            ShoppingListIcon(ListIcon.More, stringResource(R.string.list_actions))
+                        val menuLabel = stringResource(R.string.list_actions)
+                        IconButton(
+                            onClick = { showMenu = true },
+                            modifier = Modifier.semantics { contentDescription = menuLabel },
+                        ) {
+                            ShoppingListIcon(ListIcon.More)
                         }
                         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                             DropdownMenuItem(
@@ -444,16 +502,26 @@ internal fun ShoppingListScreen(
         if (reveal?.wasPurchased == true) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         if (reveal?.rows?.any { it.sourceSetId != null } == true) showProductSets = false
     }
-    newSheetConfirmation?.let { activeCount ->
+    newSheetConfirmation?.let { confirmation ->
         AlertDialog(
             onDismissRequest = viewModel::cancelNewSheet,
             title = { Text(stringResource(R.string.new_sheet)) },
-            text = { Text(stringResource(R.string.new_sheet_confirmation, activeCount)) },
+            text = { Text(stringResource(R.string.new_sheet_confirmation, confirmation.activeCount)) },
             dismissButton = {
-                TextButton(onClick = viewModel::cancelNewSheet) { Text(stringResource(R.string.cancel)) }
+                if (confirmation.selection == null) {
+                    TextButton(onClick = viewModel::cancelNewSheet) { Text(stringResource(R.string.cancel)) }
+                }
             },
             confirmButton = {
-                TextButton(onClick = viewModel::startNewSheet) { Text(stringResource(R.string.start_new_sheet)) }
+                if (confirmation.selection != null) {
+                    Column(horizontalAlignment = Alignment.End) {
+                        TextButton(onClick = viewModel::carryUnpurchased) { Text(stringResource(R.string.carry_unpurchased)) }
+                        TextButton(onClick = viewModel::startNewSheet) { Text(stringResource(R.string.clear_sheet)) }
+                        TextButton(onClick = viewModel::cancelNewSheet) { Text(stringResource(R.string.cancel)) }
+                    }
+                } else {
+                    TextButton(onClick = viewModel::startNewSheet) { Text(stringResource(R.string.start_new_sheet)) }
+                }
             },
         )
     }

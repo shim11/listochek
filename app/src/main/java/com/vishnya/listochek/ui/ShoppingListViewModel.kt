@@ -13,9 +13,11 @@ import com.vishnya.listochek.R
 import com.vishnya.listochek.data.CatalogDeletion
 import com.vishnya.listochek.data.DeletedShoppingItem
 import com.vishnya.listochek.data.ItemWriteResult
+import com.vishnya.listochek.data.FamilyListFull
 import com.vishnya.listochek.data.NewSheetResult
 import com.vishnya.listochek.data.ShoppingItem
 import com.vishnya.listochek.data.ShoppingListRepository
+import com.vishnya.listochek.data.sync.SyncConflict
 import com.vishnya.listochek.data.PurchaseGroupResult
 import com.vishnya.listochek.data.IngredientDraft
 import com.vishnya.listochek.data.ProductSetDraft
@@ -69,6 +71,7 @@ internal class ShoppingListViewModel(
     private val savedState: SavedStateHandle,
     private val diagnostics: DiagnosticLog? = null,
 ) : ViewModel() {
+    val sync = repository.coordinator
     val items: StateFlow<List<ShoppingItem>?> = repository.observeItems().stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -83,7 +86,7 @@ internal class ShoppingListViewModel(
     private val mutableHistoryNote = MutableStateFlow<HistoryRepeatResult.NoteConflict?>(null)
     val historyNote = mutableHistoryNote.asStateFlow()
     private val approvedHistoryNotes = mutableMapOf<String, com.vishnya.listochek.data.input.NoteReview>()
-    private val mutableHistoryError = MutableStateFlow(false)
+    private val mutableHistoryError = MutableStateFlow<Int?>(null)
     val historyError = mutableHistoryError.asStateFlow()
 
     fun openHistory() { savedState["history_open"] = true }
@@ -97,7 +100,7 @@ internal class ShoppingListViewModel(
 
     fun clearHistoryDialog() {
         mutableHistoryVariants.value = emptyList()
-        mutableHistoryError.value = false
+        mutableHistoryError.value = null
         mutableHistoryNote.value = null
     }
 
@@ -123,12 +126,12 @@ internal class ShoppingListViewModel(
         mutableHistoryBusy.value = true
         if (!continuing) approvedHistoryNotes.clear()
         clearHistoryDialog()
-        write(onFailure = { mutableHistoryError.value = true }, showFailure = false) {
+        write(onFailure = { mutableHistoryError.value = R.string.history_changed }, showFailure = false) {
             try {
                 when (val result = repository.repeatPurchases(ids, approvedHistoryNotes)) {
                     is HistoryRepeatResult.Variants -> mutableHistoryVariants.value = result.purchases
                     is HistoryRepeatResult.NoteConflict -> mutableHistoryNote.value = result
-                    HistoryRepeatResult.Changed -> mutableHistoryError.value = true
+                    HistoryRepeatResult.Changed -> mutableHistoryError.value = R.string.history_changed
                     is HistoryRepeatResult.Saved -> {
                         val saved = result.group.items
                         mutableReveal.value = ShoppingItemReveal(
@@ -139,6 +142,8 @@ internal class ShoppingListViewModel(
                         savedState["history_open"] = false
                     }
                 }
+            } catch (full: FamilyListFull) {
+                mutableHistoryError.value = R.string.family_list_full
             } finally {
                 mutableHistoryBusy.value = false
             }
@@ -178,9 +183,24 @@ internal class ShoppingListViewModel(
     private val mutableNotice = MutableStateFlow<ShoppingListNotice?>(null)
     val notice = mutableNotice.asStateFlow()
 
+    init {
+        if (sync != null) viewModelScope.launch {
+            sync.skipped.collect { conflict ->
+                val undo = mutableNotice.value?.takeIf { it.actionLabel == R.string.undo }
+                val message = when (conflict) {
+                    SyncConflict.SkippedRows -> R.string.sync_conflict
+                    SyncConflict.DeletedEdit -> R.string.edit_deleted
+                }
+                mutableNotice.value = ShoppingListNotice(
+                    message, actionLabel = undo?.actionLabel, action = undo?.action,
+                )
+            }
+        }
+    }
+
     private val mutableListActionBusy = MutableStateFlow(false)
     val listActionBusy = mutableListActionBusy.asStateFlow()
-    private val mutableNewSheetConfirmation = MutableStateFlow<Int?>(null)
+    private val mutableNewSheetConfirmation = MutableStateFlow<NewSheetResult.ConfirmationRequired?>(null)
     val newSheetConfirmation = mutableNewSheetConfirmation.asStateFlow()
 
     private val mutableMove = MutableStateFlow<ShoppingItemMove?>(null)
@@ -566,7 +586,9 @@ internal class ShoppingListViewModel(
         } catch (error: Exception) {
             Log.e("ShoppingList", "Could not save purchases", error)
             preview.source?.let(::restoreDraft)
-            mutablePreview.value = preview.copy(saving = false, error = R.string.save_error)
+            val message = if (error is FamilyListFull) R.string.family_list_full
+                else R.string.save_error
+            mutablePreview.value = preview.copy(saving = false, error = message)
             return
         }
         when (result) {
@@ -619,6 +641,10 @@ internal class ShoppingListViewModel(
     }
 
     private fun showPurchaseUndo(result: PurchaseGroupResult.Saved) {
+        if (sync?.cloud?.value != null) {
+            mutableNotice.value = ShoppingListNotice(R.string.input_saved, restoredCount = result.added, skippedCount = result.updated)
+            return
+        }
         mutableNotice.value = ShoppingListNotice(
             R.string.input_saved, R.string.undo, restoredCount = result.added, skippedCount = result.updated,
         ) {
@@ -669,7 +695,11 @@ internal class ShoppingListViewModel(
                     mutableEditor.value = current.copy(duplicate = result.item, saveFailed = false)
                 }
                 is ItemWriteResult.InvalidAlias -> mutableEditor.value = current.copy(invalidAlias = result)
-                is ItemWriteResult.Saved, ItemWriteResult.Missing -> mutableEditor.value = null
+                is ItemWriteResult.Saved -> mutableEditor.value = null
+                ItemWriteResult.Missing -> {
+                    mutableEditor.value = null
+                    mutableNotice.value = ShoppingListNotice(R.string.edit_deleted)
+                }
                 is ItemWriteResult.Repeated -> error("Неожиданный результат редактирования")
             }
         }
@@ -745,13 +775,24 @@ internal class ShoppingListViewModel(
         }
     }
 
-    fun startNewSheet() {
-        val confirmedActiveCount = mutableNewSheetConfirmation.value
+    fun startNewSheet() = startNewSheet(carry = false)
+
+    fun carryUnpurchased() = startNewSheet(carry = true)
+
+    private fun startNewSheet(carry: Boolean) {
+        val confirmation = mutableNewSheetConfirmation.value
         mutableNewSheetConfirmation.value = null
         writeListAction {
-            when (val result = repository.startNewSheet(confirmedActiveCount)) {
-                is NewSheetResult.ConfirmationRequired -> mutableNewSheetConfirmation.value = result.activeCount
-                is NewSheetResult.Cleared -> showGroupUndo(R.string.new_sheet, result.deleted)
+            when (val result = repository.startNewSheet(confirmation?.activeCount, confirmation?.selection, carry)) {
+                is NewSheetResult.ConfirmationRequired -> mutableNewSheetConfirmation.value = result
+                is NewSheetResult.Cleared -> {
+                    if (result.skipped > 0 && result.deleted.isEmpty()) {
+                        mutableNotice.value = ShoppingListNotice(R.string.sync_conflict)
+                    } else {
+                        val label = if (result.skipped > 0) R.string.sync_conflict else R.string.new_sheet
+                        showGroupUndo(label, result.deleted)
+                    }
+                }
             }
         }
     }
@@ -844,6 +885,10 @@ internal class ShoppingListViewModel(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                if (error is FamilyListFull) {
+                    mutableNotice.value = ShoppingListNotice(R.string.family_list_full)
+                    return@launch
+                }
                 Log.e("ShoppingList", "Could not save shopping list change", error)
                 onFailure()
                 if (showFailure) {

@@ -20,7 +20,7 @@ import com.vishnya.listochek.data.sync.SyncStore
         ProductSet::class, ProductSetItem::class, ProductSetAlias::class, PurchaseHistoryEntity::class,
         Profile::class, Pending::class,
     ],
-    version = 7,
+    version = 9,
     exportSchema = true,
 )
 internal abstract class ShoppingListDatabase : RoomDatabase() {
@@ -36,9 +36,21 @@ internal abstract class ShoppingListDatabase : RoomDatabase() {
     companion object {
         fun open(context: Context, name: String = "listochek.db"): ShoppingListDatabase {
             return Room.databaseBuilder(context.applicationContext, ShoppingListDatabase::class.java, name)
-                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6, migration6To7)
+                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6, migration6To7, migration7To8, migration8To9)
                 .build()
                 .apply { builtinCatalog = lazy { BuiltinCatalog.load(context.applicationContext.assets) } }
+        }
+
+        internal val migration8To9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sync_outbox ADD COLUMN slot INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
+        internal val migration7To8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sync_profile ADD COLUMN sequence INTEGER NOT NULL DEFAULT 0")
+            }
         }
 
         internal val migration6To7 = object : Migration(6, 7) {

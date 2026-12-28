@@ -16,7 +16,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
 
-internal class FirebaseFamilyRepository(context: Context) : FamilyRepository {
+internal class FirebaseFamilyRepository(
+    context: Context,
+    private val notifyCoordinator: Boolean = true,
+) : FamilyRepository {
+    private val app = context.applicationContext as? com.vishnya.listochek.ListochekApplication
     private val cache = context.getSharedPreferences("family", Context.MODE_PRIVATE)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val functions = FirebaseFunctions.getInstance("me-west1")
@@ -58,6 +62,10 @@ internal class FirebaseFamilyRepository(context: Context) : FamilyRepository {
                 val parsed = parseFamily(family, uid)
                 cache.edit().putString(uid, family.toString()).apply()
                 FamilyState.Active(parsed)
+            }
+            if (notifyCoordinator) {
+                app?.sync?.membershipChanged(uid, state)
+                if (action != FamilyAction.Get) app?.sync?.refresh()
             }
             val invitation = response.optJSONObject("invitation")?.let {
                 Invitation(JOIN_PREFIX + it.getString("token"), started + it.getLong("remainingMs"))
@@ -114,6 +122,7 @@ internal class FirebaseFamilyRepository(context: Context) : FamilyRepository {
             is FamilyAction.Remove -> mapOf("action" to "remove", "target" to action.target.membershipId)
             is FamilyAction.Transfer -> mapOf("action" to "transfer", "target" to action.target.membershipId)
             FamilyAction.Delete -> mapOf("action" to "delete")
+            FamilyAction.Leave -> mapOf("action" to "leave")
             FamilyAction.Invite -> mapOf("action" to "invite")
             is FamilyAction.Revoke -> mapOf("action" to "revoke", "target" to action.target.membershipId,
                 "inviteId" to requireNotNull(action.target.invitationId))
@@ -128,6 +137,6 @@ internal class FirebaseFamilyRepository(context: Context) : FamilyRepository {
                 row.getString("role") == "owner", row.optString("invitation").ifEmpty { null })
         }
         check(members.size == data.getInt("memberCount") && members.size in 1..10)
-        return Family(data.getString("name"), data.getLong("revision"), members, members.single { it.uid == uid })
+        return Family(data.getString("name"), data.getLong("revision"), members, members.single { it.uid == uid }, data.getString("id"))
     }
 }

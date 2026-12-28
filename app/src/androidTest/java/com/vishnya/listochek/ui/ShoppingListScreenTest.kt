@@ -17,6 +17,12 @@ import android.view.accessibility.AccessibilityWindowInfo
 import androidx.activity.compose.setContent
 import androidx.compose.ui.graphics.luminance
 import androidx.lifecycle.SavedStateHandle
+import androidx.room.withTransaction
+import com.vishnya.listochek.data.sync.Cloud
+import com.vishnya.listochek.data.sync.encode
+import com.vishnya.listochek.data.sync.operation
+import com.vishnya.listochek.data.sync.pending
+import org.json.JSONArray
 import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -48,6 +54,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
@@ -71,6 +78,265 @@ class ShoppingListScreenTest {
         "Название" to "editor-Name", "Кол-во" to "editor-Quantity", "Единица" to "editor-Unit",
         "Примечание" to "editor-Note", "Поиск категории" to "editor-Category", "Другое название" to "editor-Alias",
     )
+
+    @Test
+    fun deletedWhileEditingShowsWarning(): Unit = withList(1) { repo, items ->
+        val item = items.single()
+        openEditor(item)
+        setEditable("5", "Кол-во")
+        repo.deleteItem(item.id)
+        val replacement = (repo.addItem(item.displayName) as ItemWriteResult.Saved).item
+        repo.editItem(replacement.id, replacement.displayName, "9", "шт.", "")
+        clickVisible(text = "Сохранить")
+        bounds(text = context.getString(com.vishnya.listochek.R.string.edit_deleted))
+        val row = repo.database.shoppingItemDao().itemsToClear(false).single()
+        assertEquals(replacement.id, row.id)
+        assertEquals("9", row.quantity)
+    }
+
+    @Test
+    fun demoSwitchRequiresConsent(): Unit = runBlocking {
+        assumeTrue(com.vishnya.listochek.BuildConfig.DEMO)
+        assumeTrue(Build.FINGERPRINT.contains("generic") || Build.FINGERPRINT.contains("emulator") ||
+            Build.PRODUCT.startsWith("sdk_gphone"))
+        val app = context.applicationContext as com.vishnya.listochek.ListochekApplication
+        val repo = app.shoppingListRepository
+        val store = repo.database.syncStore()
+        val sync = requireNotNull(app.sync)
+        val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
+        val families = com.vishnya.listochek.family.FirebaseFamilyRepository(context)
+        val activity = androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java)
+        val email = "${UUID.randomUUID()}@example.org"
+        val password = UUID.randomUUID().toString()
+        fun network(mode: String) {
+            for (transport in listOf("wifi", "data")) {
+                AutoCloseInputStream(ui.executeShellCommand("svc $transport $mode")).use { it.readBytes() }
+            }
+        }
+        suspend fun createFamily() {
+            val result = families.execute(auth.currentUser!!.uid, com.vishnya.listochek.family.FamilyAction.Create(""), null)
+            assertTrue(result.state is com.vishnya.listochek.family.FamilyState.Active)
+        }
+        try {
+            assertNull(store.profile())
+            assertTrue(context.getString(com.vishnya.listochek.R.string.family_sign_in_error).contains("тестовый аккаунт"))
+            repo.addItem("Хлеб")
+            com.google.android.gms.tasks.Tasks.await(auth.createUserWithEmailAndPassword(email, password),
+                20, java.util.concurrent.TimeUnit.SECONDS)
+            createFamily()
+            waitUntil("Первый импорт") { sync.cloud.value == com.vishnya.listochek.data.sync.Cloud.Synced }
+            val first = requireNotNull(store.profile())
+            network("disable")
+            waitUntil("Офлайн") { sync.cloud.value == com.vishnya.listochek.data.sync.Cloud.Offline }
+            repo.addItem("Сыр")
+            auth.signOut()
+            waitUntil("Выход с очередью") { sync.cloud.value == null }
+            assertEquals(first.scope, store.head()!!.scope)
+            network("enable")
+            waitUntil("Подключение") { context.getSystemService(android.net.ConnectivityManager::class.java).activeNetwork != null }
+            com.google.android.gms.tasks.Tasks.await(auth.signInWithEmailAndPassword(email, password),
+                20, java.util.concurrent.TimeUnit.SECONDS)
+            waitUntil("Возобновление") { sync.cloud.value == com.vishnya.listochek.data.sync.Cloud.Synced }
+            val old = requireNotNull(store.profile())
+            assertEquals(first.importId, old.importId)
+            assertEquals(first.sequence + 1, old.sequence)
+            assertTrue(store.queue().isEmpty())
+            network("disable")
+            waitUntil("Повторный офлайн") { sync.cloud.value == com.vishnya.listochek.data.sync.Cloud.Offline }
+            val queued = (repo.addItem("Крупа") as ItemWriteResult.Saved).item
+            auth.signOut()
+            waitUntil("Выход") { sync.cloud.value == null }
+            network("enable")
+            waitUntil("Подключение") { context.getSystemService(android.net.ConnectivityManager::class.java).activeNetwork != null }
+            com.google.android.gms.tasks.Tasks.await(auth.signInAnonymously(), 20, java.util.concurrent.TimeUnit.SECONDS)
+            createFamily()
+            waitUntil("Подтверждение") { sync.importConsent() != null }
+            val previous = sync.importConsent()
+            instrumentation.runOnMainSync { sync.retry() }
+            waitUntil("Повторная проверка") { sync.importConsent() != null && sync.importConsent() != previous }
+            assertEquals(old, store.profile())
+            assertEquals(old.scope, store.head()!!.scope)
+            assertEquals(queued.id, repo.database.shoppingItemDao().findById(queued.id)!!.id)
+            clickVisible(description = context.getString(com.vishnya.listochek.R.string.sync_isolated))
+            clickVisible(text = "Подключить к новой семье")
+            clickVisible(text = "Передать список")
+            waitUntil("Новый импорт") { sync.cloud.value == com.vishnya.listochek.data.sync.Cloud.Synced }
+            val fresh = requireNotNull(store.profile())
+            assertTrue(fresh.uid != old.uid && fresh.importId != old.importId)
+            assertEquals(1L, fresh.sequence)
+            assertEquals(old.copy(slot = 2), store.archivedProfile(2))
+            assertEquals(old.scope, store.archivedQueue(2).single().scope)
+            assertEquals(setOf("Хлеб", "Сыр", "Крупа"),
+                repo.database.shoppingItemDao().itemsToClear(false).map { it.displayName }.toSet())
+        } finally {
+            network("enable")
+            activity.close()
+            auth.signOut()
+        }
+    }
+
+    @Test
+    fun demoCloudRecoversAfterDeletingRejectedItem(): Unit = runBlocking {
+        assumeTrue(com.vishnya.listochek.BuildConfig.DEMO)
+        val app = context.applicationContext as com.vishnya.listochek.ListochekApplication
+        val repo = app.shoppingListRepository
+        val sync = requireNotNull(app.sync)
+        val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
+        val store = repo.database.syncStore()
+        val items = repo.database.shoppingItemDao()
+        assertNull(store.profile())
+        val milk = (repo.addItem("Молоко") as ItemWriteResult.Saved).item
+        val row = items.findById(milk.id)!!
+        repo.database.withTransaction {
+            repeat(199) {
+                items.insert(row.copy(id = UUID.randomUUID().toString(), displayName = "Товар $it",
+                    nameKey = "товар $it", productId = null, sortKey = it.toLong() + 1))
+            }
+        }
+        val activity = androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java)
+        try {
+            com.google.android.gms.tasks.Tasks.await(auth.signInAnonymously(), 20, java.util.concurrent.TimeUnit.SECONDS)
+            val families = com.vishnya.listochek.family.FirebaseFamilyRepository(context)
+            val uid = requireNotNull(auth.currentUser).uid
+            families.execute(uid, com.vishnya.listochek.family.FamilyAction.Create(""), null)
+            waitUntil("Импорт") { sync.cloud.value == Cloud.Synced }
+            val profile = requireNotNull(store.profile())
+            // Старая очередь с 201-й строкой, записанная до появления клиентской проверки.
+            val extra = row.copy(id = UUID.randomUUID().toString(), displayName = "Лишний товар",
+                nameKey = "лишний товар", productId = null, sortKey = -1)
+            val add = profile.operation("add").put("items", JSONArray().put(repo.catalog().encode(extra)))
+            repo.database.withTransaction {
+                items.insert(extra)
+                store.insert(profile.pending(add))
+            }
+            waitUntil("Переполнение") { sync.cloud.value == Cloud.Capacity }
+            clickVisible(description = context.getString(com.vishnya.listochek.R.string.sync_capacity))
+            bounds(text = context.getString(com.vishnya.listochek.R.string.sync_full_item, extra.displayName))
+            clickVisible(text = "Готово")
+            repo.deleteItem(extra.id)
+            val worker = async(Dispatchers.Default) { sync.work(profile.importId) }
+            waitUntil("Восстановление") { sync.cloud.value == Cloud.Synced }
+            assertTrue(worker.await())
+            assertEquals(profile.sequence, store.profile()!!.sequence)
+            assertTrue(store.queue().isEmpty())
+            assertEquals(200, items.itemsToClear(false).size)
+            java.io.File(context.noBackupFilesDir, "recovery-${add.getString("operationId")}.json").delete()
+        } finally {
+            activity.close()
+            auth.signOut()
+        }
+    }
+
+    @Test
+    fun demoCoordinatorAndCloud(): Unit = runBlocking {
+        assumeTrue(com.vishnya.listochek.BuildConfig.DEMO)
+        val app = context.applicationContext as com.vishnya.listochek.ListochekApplication
+        val repo = app.shoppingListRepository
+        val sync = requireNotNull(app.sync)
+        val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
+        val settings = AppearanceSettings(context)
+        val old = settings.values.first()
+        val activity = androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java)
+        val store = repo.database.syncStore()
+        try {
+            assertNull(store.profile())
+            repo.addItem("Молоко")
+            assertNull(sync.cloud.value)
+            com.google.android.gms.tasks.Tasks.await(auth.signInAnonymously(), 20, java.util.concurrent.TimeUnit.SECONDS)
+            val families = com.vishnya.listochek.family.FirebaseFamilyRepository(context)
+            val uid = requireNotNull(auth.currentUser).uid
+            val created = families.execute(uid, com.vishnya.listochek.family.FamilyAction.Create(""), null)
+            assertTrue(created.state is com.vishnya.listochek.family.FamilyState.Active)
+            waitUntil("Обмен") { sync.cloud.value == com.vishnya.listochek.data.sync.Cloud.Synced }
+            val profile = requireNotNull(store.profile())
+            val label = context.getString(com.vishnya.listochek.R.string.sync_done)
+            for (palette in Palette.entries) {
+                settings.select(palette)
+                for (size in ListSize.entries) {
+                    settings.select(size)
+                    instrumentation.waitForIdleSync()
+                    val cloud = bounds(description = label)
+                    val mode = bounds(text = "Покупки")
+                    val sheet = bounds(description = "Новый листочек")
+                    assertTrue("$palette $size $cloud",
+                        (cloud.left >= mode.right || cloud.top >= mode.bottom) && cloud.right <= sheet.left)
+                    assertEquals(bounds(text = "Дома").height(), mode.height())
+                    assertTrue(cloud.width() >= 47 * context.resources.displayMetrics.density)
+                    assertTrue(cloud.height() >= 47 * context.resources.displayMetrics.density)
+                }
+            }
+            assertTrue(store.queue().isEmpty())
+            clickVisible(description = label)
+            bounds(text = label)
+            clickVisible(text = "Готово")
+            clickVisible(description = "Новый листочек")
+            bounds(text = "Перенести некупленные позиции")
+            bounds(text = "Очистить весь список")
+            clickVisible(text = "Отмена")
+            assertEquals(1, repo.database.shoppingItemDao().itemsToClear(false).size)
+            val emulator = Build.FINGERPRINT.contains("generic") || Build.FINGERPRINT.contains("emulator") ||
+                Build.PRODUCT.startsWith("sdk_gphone")
+            fun airplane(mode: String) {
+                AutoCloseInputStream(ui.executeShellCommand("cmd connectivity airplane-mode $mode"))
+                    .use { it.readBytes() }
+            }
+            if (emulator) {
+                airplane("enable")
+                try {
+                    waitUntil("Потеря сети") { sync.cloud.value == com.vishnya.listochek.data.sync.Cloud.Offline }
+                    bounds(description = context.getString(com.vishnya.listochek.R.string.sync_offline))
+                    activity.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+                    delay(1100)
+                    repo.addItem("Хлеб")
+                    repo.addItem("Сыр")
+                    assertEquals(2, store.queue().size)
+                    assertEquals(profile.sequence, store.profile()!!.sequence)
+                } finally {
+                    airplane("disable")
+                }
+            } else {
+                activity.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+                delay(1100)
+                repo.addItem("Хлеб")
+                repo.addItem("Сыр")
+            }
+            kotlinx.coroutines.withTimeout(30000) {
+                store.observeProfile().first { it != null && it.sequence == profile.sequence + 2 }
+            }
+            assertTrue(store.queue().isEmpty())
+            val work = androidx.work.WorkManager.getInstance(context)
+                .getWorkInfosForUniqueWorkLiveData("sync-${profile.importId}")
+            val result = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val observer = androidx.lifecycle.Observer<List<androidx.work.WorkInfo>> { jobs ->
+                if (jobs.any { it.state == androidx.work.WorkInfo.State.SUCCEEDED }) result.complete(Unit)
+            }
+            instrumentation.runOnMainSync { work.observeForever(observer) }
+            try {
+                kotlinx.coroutines.withTimeout(10000) { result.await() }
+            } finally {
+                instrumentation.runOnMainSync { work.removeObserver(observer) }
+            }
+            activity.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+            waitUntil("Повторное подключение") { sync.cloud.value == com.vishnya.listochek.data.sync.Cloud.Synced }
+            auth.signOut()
+            waitUntil("Выход") { sync.cloud.value == null }
+            assertEquals(3, repo.database.shoppingItemDao().itemsToClear(false).size)
+            assertTrue(runCatching { repo.addItem("Чужой товар") }.isFailure)
+            com.google.android.gms.tasks.Tasks.await(auth.signInAnonymously(), 20, java.util.concurrent.TimeUnit.SECONDS)
+            val other = requireNotNull(auth.currentUser).uid
+            assertTrue(uid != other)
+            families.execute(other, com.vishnya.listochek.family.FamilyAction.Create(""), null)
+            delay(1000)
+            assertEquals(uid, store.profile()!!.uid)
+            assertEquals(profile.sequence + 2, store.profile()!!.sequence)
+            assertTrue(runCatching { repo.addItem("Чужой товар") }.isFailure)
+        } finally {
+            activity.close()
+            settings.select(old.palette)
+            settings.select(old.size)
+            auth.signOut()
+        }
+    }
 
     @Test
     fun familySessionPreservesLocalList(): Unit {
@@ -362,6 +628,48 @@ class ShoppingListScreenTest {
             database.close()
             context.deleteDatabase(dbName)
         }
+    }
+
+    @Test
+    fun incomingRowsRespectVisibleAnchorAndMode(): Unit = withList(30) { repo, items ->
+        suspend fun incoming(name: String) {
+            // Вставка в Room без локальной команды показа, как при получении снимка.
+            repo.addItem(name)
+            repo.awaitItems(name) { it.first().displayName == name }
+            ui.waitForIdle(300, 3000)
+        }
+        incoming("Первый новый")
+        bounds(text = "Первый новый")
+        val list = ui.rootInActiveWindow.descendants().first { it.isScrollable && !it.isEditable }
+        list.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+        ui.waitForIdle(300, 3000)
+        waitUntil { !exists(text = "Первый новый") }
+        val anchor = items.first { exists(text = it.displayName) }
+        val position = bounds(text = anchor.displayName)
+        incoming("Второй новый")
+        assertEquals(position, bounds(text = anchor.displayName))
+        assertFalse(exists(text = "Второй новый"))
+        tap(bounds(text = "Покупки"))
+        bounds(text = "Второй новый")
+        val shoppingAnchor = bounds(text = "Второй новый")
+        incoming("Третий новый")
+        assertEquals(shoppingAnchor, bounds(text = "Второй новый"))
+    }
+
+    @Test
+    fun modeBarFitsBothLabels(): Unit = withList(1) { _, _ ->
+        val home = bounds(text = "Дома")
+        val shopping = bounds(text = "Покупки")
+        assertEquals(home.height(), shopping.height())
+        assertTrue(home.right <= shopping.left)
+        val sheet = bounds(description = "Новый листочек")
+        val menu = bounds(description = "Действия со списком")
+        assertTrue(sheet.right <= menu.left)
+        assertTrue(sheet.width() >= 47 * context.resources.displayMetrics.density)
+        tap(shopping)
+        ui.waitForIdle(250, 3000)
+        tap(home)
+        ui.waitForIdle(250, 3000)
     }
 
     @Test
@@ -1864,7 +2172,15 @@ class ShoppingListScreenTest {
             instrumentation.runOnMainSync {
                 launched.setContent {
                     if (familyProvider == null) launched.ListochekContent(model)
-                    else launched.ListochekContent(model) { familyProvider }
+                    else launched.ListochekContent(model, provider = { familyProvider }, families = {
+                        object : com.vishnya.listochek.family.FamilyRepository {
+                            override suspend fun execute(
+                                uid: String,
+                                action: com.vishnya.listochek.family.FamilyAction,
+                                current: com.vishnya.listochek.family.Family?,
+                            ) = com.vishnya.listochek.family.FamilyResult(com.vishnya.listochek.family.FamilyState.Empty(""))
+                        }
+                    })
                 }
             }
             ui.waitForIdle(250, 4_000)

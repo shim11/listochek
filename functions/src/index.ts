@@ -15,6 +15,7 @@ const fields = {
   remove: ["membershipId", "revision", "target"],
   transfer: ["membershipId", "revision", "target"],
   delete: ["membershipId", "revision"],
+  leave: ["membershipId", "revision"],
   invite: ["membershipId", "revision"],
   revoke: ["membershipId", "revision", "target", "inviteId"],
   preview: ["token"],
@@ -260,7 +261,7 @@ export const family = onCall({
       delete target.invitation;
       return current();
     }
-    if (action !== "profile" && me.role !== "owner") {
+    if (action === "leave" ? me.role !== "member" : action !== "profile" && me.role !== "owner") {
       recordAttempt();
       return { forbidden: true };
     }
@@ -272,7 +273,7 @@ export const family = onCall({
       }
     }
     const nextEpoch = randomUUID();
-    const affected = action === "delete" ? members : action === "remove" ? [target!] : [];
+    const affected = action === "delete" ? members : action === "remove" ? [target!] : action === "leave" ? [me] : [];
     const bindings = await Promise.all(affected.map(m => tx.get(db.collection("users").doc(m.uid))));
     recordAttempt();
     for (const [index, binding] of bindings.entries()) {
@@ -290,6 +291,10 @@ export const family = onCall({
       tx.update(ref, { status: "closed", closedAt: FieldValue.serverTimestamp(), memberCount: 0,
         ownerUid: FieldValue.delete(), name: FieldValue.delete(), revision: state.revision });
       return { epoch: nextEpoch, family: null };
+    }
+    if (action === "leave") {
+      tx.update(ref, {revision:state.revision, memberCount:members.length - 1});
+      return {epoch:nextEpoch, family:null};
     }
     if (action === "remove") members.splice(members.indexOf(target!), 1);
     if (action === "transfer") {

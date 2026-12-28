@@ -1,5 +1,7 @@
 package com.vishnya.listochek.data.sync
 
+import androidx.room.ColumnInfo
+import kotlinx.coroutines.flow.Flow
 import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Insert
@@ -17,6 +19,7 @@ internal data class Profile(
     val importId: String,
     val revision: Long = 0,
     val ready: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val sequence: Long = 0,
     @PrimaryKey val slot: Int = 1,
 ) {
     val scope get() = Scope(uid, familyId, membershipId)
@@ -34,14 +37,40 @@ internal data class Pending(
     val lease: String? = null,
     val leaseUntil: Long = 0,
     val failure: String? = null,
+    @ColumnInfo(defaultValue = "1") val slot: Int = 1,
 ) {
     val scope get() = Scope(uid, familyId, membershipId)
+    val fullHash get() = failure?.takeIf {
+        it.startsWith("FULL:") || it.startsWith("RECOVER:") || it.startsWith("STOP:")
+    }?.substringAfter(':')?.takeIf { it.length == 64 }
+    val awaitingAck get() = lease != null || attempts > 0
 }
 
 @Dao
 internal interface SyncStore {
     @Query("SELECT * FROM sync_profile WHERE slot = 1")
     suspend fun profile(): Profile?
+
+    @Query("SELECT * FROM sync_profile WHERE slot = 1")
+    fun observeProfile(): Flow<Profile?>
+
+    @Query("SELECT * FROM sync_outbox WHERE slot = 1 ORDER BY rowid LIMIT 1")
+    fun observeHead(): Flow<Pending?>
+
+    @Query("SELECT COALESCE(MAX(slot), 1) + 1 FROM sync_profile")
+    suspend fun nextArchiveSlot(): Int
+
+    @Query("UPDATE sync_profile SET slot = :slot WHERE slot = 1")
+    suspend fun archiveProfile(slot: Int): Int
+
+    @Query("UPDATE sync_outbox SET slot = :slot WHERE slot = 1")
+    suspend fun archiveQueue(slot: Int): Int
+
+    @Query("SELECT * FROM sync_profile WHERE slot = :slot")
+    suspend fun archivedProfile(slot: Int): Profile?
+
+    @Query("SELECT * FROM sync_outbox WHERE slot = :slot ORDER BY rowid")
+    suspend fun archivedQueue(slot: Int): List<Pending>
 
     @Insert
     suspend fun insert(profile: Profile)
@@ -55,12 +84,15 @@ internal interface SyncStore {
     @Update
     suspend fun update(operation: Pending)
 
-    @Query("SELECT * FROM sync_outbox ORDER BY rowid")
+    @Query("SELECT * FROM sync_outbox WHERE slot = 1 ORDER BY rowid")
     suspend fun queue(): List<Pending>
 
-    @Query("SELECT * FROM sync_outbox ORDER BY rowid LIMIT 1")
+    @Query("SELECT * FROM sync_outbox WHERE slot = 1 ORDER BY rowid LIMIT 1")
     suspend fun head(): Pending?
 
-    @Query("DELETE FROM sync_outbox WHERE operationId = :id AND lease = :lease")
+    @Query("DELETE FROM sync_outbox WHERE slot = 1 AND operationId IN (:ids)")
+    suspend fun cancelRejected(ids: List<String>): Int
+
+    @Query("DELETE FROM sync_outbox WHERE slot = 1 AND operationId = :id AND lease = :lease")
     suspend fun acknowledge(id: String, lease: String): Int
 }

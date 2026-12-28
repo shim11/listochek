@@ -17,15 +17,35 @@ android {
         applicationId = "com.vishnya.listochek"
         minSdk = 23
         targetSdk = 36
-        versionCode = 28
-        versionName = "0.8.4"
+        versionCode = 34
+        versionName = "0.8.5.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+
+    buildTypes {
+        getByName("debug") {
+            buildConfigField("boolean", "DEMO", "false")
+        }
+        getByName("release") {
+            buildConfigField("boolean", "DEMO", "false")
+        }
+        create("demo") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".demo"
+            matchingFallbacks += "debug"
+            buildConfigField("boolean", "DEMO", "true")
+            val host = providers.gradleProperty("listochekEmulatorHost").orElse("10.0.2.2").get()
+            require(host.matches(Regex("[0-9.]+")))
+            buildConfigField("String", "EMULATOR_HOST", "\"$host\"")
+        }
+    }
+    testBuildType = providers.gradleProperty("listochekTestType").orElse("debug").get()
 
     sourceSets.getByName("androidTest").assets.srcDir("schemas")
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     compileOptions {
@@ -33,6 +53,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
+tasks.matching { it.name == "processDemoGoogleServices" }.configureEach { enabled = false }
 
 kotlin {
     compilerOptions {
@@ -49,6 +71,7 @@ dependencies {
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.auth)
     implementation(libs.firebase.functions)
+    add("demoImplementation", "com.google.firebase:firebase-iid-interop:17.1.0")
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services.auth)
     implementation(libs.googleid)
@@ -62,7 +85,8 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel)
     implementation(libs.androidx.room.runtime)
-    compileOnly("androidx.work:work-runtime:2.7.0") { isTransitive = false }
+    implementation("androidx.work:work-runtime-ktx:2.7.0")
+    implementation("androidx.lifecycle:lifecycle-process:2.10.0")
     implementation(libs.kotlinx.coroutines.android)
     ksp(libs.androidx.room.compiler)
 

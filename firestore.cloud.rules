@@ -1,0 +1,35 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Admin SDK: syncAccess/pilot = {familyId, members: {uid: membershipId}}.
+    // users/{uid} binds the current membership to an active protocol-1 family.
+    // Only the caller's membership, the list snapshot and paged events are readable.
+    function active(familyId) {
+      let uid = request.auth.uid;
+      let pilot = get(/databases/$(database)/documents/syncAccess/pilot).data;
+      let user = get(/databases/$(database)/documents/users/$(uid)).data;
+      let member = get(/databases/$(database)/documents/families/$(familyId)/members/$(uid)).data;
+      let family = get(/databases/$(database)/documents/families/$(familyId)).data;
+      return pilot.familyId == familyId && pilot.members[uid] == user.membershipId &&
+        user.familyId == familyId && member.uid == uid &&
+        member.membershipId == user.membershipId && member.role in ['owner', 'member'] &&
+        family.status == 'active' && family.protocolVersion == 1;
+    }
+    function allowed(familyId) {
+      return request.auth != null && request.auth.token.firebase.sign_in_provider == 'google.com' &&
+        active(familyId);
+    }
+    match /families/{familyId}/members/{uid} {
+      allow get: if allowed(familyId) && uid == request.auth.uid;
+    }
+    match /families/{familyId}/events/{eventId} {
+      allow list: if allowed(familyId) && request.query.limit <= 100;
+    }
+    match /families/{familyId}/sync/list {
+      allow get: if allowed(familyId);
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

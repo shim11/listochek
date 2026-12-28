@@ -233,6 +233,9 @@ private fun Roster(family: Family, edit: ((FamilyAction) -> Unit)?) {
                 }
             }
         }
+        if (edit != null && !family.me.owner) {
+            TextButton(onClick = { edit(FamilyAction.Leave) }) { Text(stringResource(R.string.family_leave)) }
+        }
         if (edit != null && family.me.owner) {
             TextButton(onClick = { edit(FamilyAction.Delete) }) {
                 Text(stringResource(R.string.family_delete), color = MaterialTheme.colorScheme.error)
@@ -249,6 +252,7 @@ private fun FamilyDialog(action: FamilyAction, family: Family, dismiss: () -> Un
         is FamilyAction.Remove -> stringResource(R.string.family_remove_title, action.target.name)
         is FamilyAction.Transfer -> stringResource(R.string.family_transfer_title, action.target.name)
         FamilyAction.Delete -> stringResource(R.string.family_delete_title, family.name)
+        FamilyAction.Leave -> stringResource(R.string.family_leave)
         is FamilyAction.Revoke -> stringResource(R.string.invite_revoke_title, action.target.name)
         else -> return
     }
@@ -270,6 +274,8 @@ private fun FamilyDialog(action: FamilyAction, family: Family, dismiss: () -> Un
                     isError = name.length > 60,
                     supportingText = { Text(stringResource(R.string.family_name_limit)) },
                 )
+            } else if (action == FamilyAction.Leave) {
+                Text(stringResource(R.string.family_leave_message))
             } else if (action == FamilyAction.Delete) {
                 Text(stringResource(R.string.family_delete_message))
             }
@@ -290,6 +296,7 @@ private fun FamilyDialog(action: FamilyAction, family: Family, dismiss: () -> Un
                     is FamilyAction.Transfer -> R.string.family_transfer
                     is FamilyAction.Remove -> R.string.family_remove
                     FamilyAction.Delete -> R.string.delete_confirm
+                    FamilyAction.Leave -> R.string.family_leave
                     is FamilyAction.Revoke -> R.string.invite_revoke
                     else -> R.string.save_item
                 }))
@@ -317,7 +324,7 @@ private fun GoogleButton(enabled: Boolean, onClick: () -> Unit) {
         border = BorderStroke(1.dp, Color(0xFF747775)),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
     ) {
-        Image(painterResource(R.drawable.google_g), contentDescription = null, Modifier.size(20.dp))
+        if (!com.vishnya.listochek.BuildConfig.DEMO) Image(painterResource(R.drawable.google_g), contentDescription = null, Modifier.size(20.dp))
         Spacer(Modifier.width(10.dp))
         Text(stringResource(R.string.family_sign_in), fontSize = 14.sp, fontWeight = FontWeight.Medium)
     }

@@ -4,12 +4,16 @@ import android.database.sqlite.SQLiteDatabase
 import androidx.room.withTransaction
 import androidx.test.platform.app.InstrumentationRegistry
 import com.vishnya.listochek.data.local.ShoppingListDatabase
+import com.vishnya.listochek.data.input.PurchaseAddition
+import com.vishnya.listochek.data.input.PurchaseDraftRow
+import com.vishnya.listochek.data.input.SetIngredientSource
 import com.vishnya.listochek.data.sync.*
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -22,12 +26,13 @@ class SyncTest {
     private val scope = Scope("alice", "family", "membership")
     private var active: Scope? = scope
     private var now = 1000L
+    private var session = 0L
     private lateinit var db: ShoppingListDatabase
     private val fake = TestProvider()
 
     private fun open(): SyncEngine {
         db = ShoppingListDatabase.open(context, name)
-        return SyncEngine(context, db, fake, { active }, { now })
+        return SyncEngine(context, db, fake, { active }, { now }, { session })
     }
 
     @After
@@ -37,6 +42,21 @@ class SyncTest {
             db.close()
         }
         context.deleteDatabase(name)
+    }
+
+    @Test
+    fun importApprovalIsBoundToMembershipAndSession() {
+        val first = ImportConsent(null, scope, 1)
+        assertEquals(!com.vishnya.listochek.BuildConfig.DEMO, first.requiresApproval(null))
+        assertFalse(first.requiresApproval(first))
+        val previous = Profile(scope.uid, scope.familyId, scope.membershipId, UUID.randomUUID().toString())
+        val next = ImportConsent(previous, scope.copy(uid = "bob"), 2)
+        assertTrue(next.requiresApproval(null))
+        assertTrue(next.requiresApproval(first))
+        assertTrue(next.requiresApproval(next.copy(session = 1)))
+        assertTrue(next.requiresApproval(next.copy(target = scope)))
+        assertFalse(next.requiresApproval(next))
+        assertFalse(ImportConsent(previous, scope, 2).requiresApproval(null))
     }
 
     @Test
@@ -125,6 +145,8 @@ class SyncTest {
         assertEquals(2, db.syncStore().queue().size)
         now += 1000
         active = scope.copy(uid = "bob")
+        val reopened = ShoppingListRepository(db)
+        assertEquals(1, reopened.observeItems().first().size)
         assertEquals(Delivery.Blocked, resumed.deliver())
         assertTrue(runCatching { ShoppingListRepository(db).addItem("Чужой товар") }.isFailure)
         assertEquals(2, db.syncStore().queue().size)
@@ -140,6 +162,40 @@ class SyncTest {
         assertEquals(2, fake.applied)
         assertTrue(db.syncStore().profile()!!.ready)
         assertEquals(1, Snapshot(context, db).verified(profile).getJSONArray("shopping_items").length())
+    }
+
+    @Test
+    fun offlineQueueKeepsOrderAcrossRepeatedFailuresAndReopen() = runBlocking {
+        var engine = open()
+        val repo = ShoppingListRepository(db)
+        val item = (repo.addItem("Молоко") as ItemWriteResult.Saved).item
+        engine.connect(scope)
+        assertEquals(Delivery.Sent, engine.deliver())
+        repeat(64) { index ->
+            repo.editItem(item.id, item.displayName, (index + 1).toString(), "шт.", "")
+        }
+        val ids = db.syncStore().queue().map { it.operationId }
+        assertEquals(64, ids.size)
+        now += 7 * 24 * 60 * 60 * 1000L
+        db.close()
+        engine = open()
+        val store = db.syncStore()
+        for ((index, id) in ids.withIndex()) {
+            assertEquals(id, store.head()!!.operationId)
+            if (index % 8 == 0) {
+                fake.loseReply = true
+                assertEquals(Delivery.Waiting, engine.deliver())
+                val pending = store.head()!!
+                assertEquals(id, pending.operationId)
+                assertEquals(Delivery.Waiting, engine.deliver())
+                now = pending.retryAt
+            }
+            assertEquals(Delivery.Sent, engine.deliver())
+            assertEquals("64", db.shoppingItemDao().findById(item.id)!!.quantity)
+        }
+        assertEquals(65, fake.applied)
+        assertEquals(65L, store.profile()!!.sequence)
+        assertTrue(store.queue().isEmpty())
     }
 
     @Test
@@ -168,6 +224,41 @@ class SyncTest {
     }
 
     @Test
+    fun newMembershipArchivesPendingWithoutReplayingIt() = runBlocking {
+        val engine = open()
+        val repo = ShoppingListRepository(db)
+        val store = db.syncStore()
+        repo.addItem("Хлеб")
+        val old = engine.connect(scope)
+        repo.addItem("Сыр")
+        val queue = store.queue()
+        val backup = Snapshot(context, db).file(old)
+        val original = backup.readBytes()
+        val next = Scope("bob", "other", "new")
+        active = next
+        assertTrue(runCatching { engine.connect(next) }.isFailure)
+        assertEquals(Delivery.Blocked, engine.deliver())
+        assertEquals(0, fake.calls)
+        assertEquals(queue, store.queue())
+        assertTrue(runCatching { engine.connect(next, old.copy(sequence = 1)) }.isFailure)
+        val fresh = engine.connect(next, old)
+        assertEquals(old.copy(slot = 2), store.archivedProfile(2))
+        assertEquals(queue.map { it.copy(slot = 2) }, store.archivedQueue(2))
+        assertArrayEquals(original, backup.readBytes())
+        val pending = store.queue().single()
+        assertEquals(next, pending.scope)
+        assertNotEquals(old.importId, fresh.importId)
+        assertEquals(fresh.importId, pending.operationId)
+        assertEquals(2, JSONObject(pending.payload).getJSONArray("items").length())
+        assertEquals(Delivery.Sent, engine.deliver())
+        assertEquals(1, fake.calls)
+        assertEquals(2, db.shoppingItemDao().itemsToClear(false).size)
+        assertEquals(queue.map { it.copy(slot = 2) }, store.archivedQueue(2))
+        backup.delete()
+        Unit
+    }
+
+    @Test
     fun accountChangeDuringReplyAndPermanentError() = runBlocking {
         val engine = open()
         engine.connect(scope)
@@ -188,7 +279,308 @@ class SyncTest {
         assertEquals(2, fake.calls)
     }
 
+    @Test
+    fun lateSnapshotAfterReturningToSameMembership() = runBlocking {
+        val engine = open()
+        val repo = ShoppingListRepository(db)
+        repo.addItem("Хлеб")
+        engine.connect(scope)
+        assertEquals(Delivery.Sent, engine.deliver())
+        val snapshot = JSONObject(fake.lastReply.toString()).put("revision", 2).put("eventRevision", 2)
+        snapshot.put("items", JSONArray())
+        fake.pause = true
+        val job = async { engine.receive(scope, snapshot) }
+        fake.started.await()
+        active = null
+        session++
+        active = scope
+        fake.resume.complete(Unit)
+        assertFalse(job.await())
+        assertEquals(1L, db.syncStore().profile()!!.revision)
+        assertEquals("Хлеб", db.shoppingItemDao().itemsToClear(false).single().displayName)
+    }
+
+    @Test
+    fun lateReplyAfterReturningToSameMembership() = runBlocking {
+        val engine = open()
+        val profile = engine.connect(scope)
+        fake.pause = true
+        val job = async { engine.deliver() }
+        fake.started.await()
+        active = null
+        session++
+        active = scope
+        fake.resume.complete(Unit)
+        assertEquals(Delivery.Blocked, job.await())
+        assertEquals(profile, db.syncStore().profile())
+        assertEquals(1, db.syncStore().queue().size)
+        now += 90_001
+        assertEquals(Delivery.Sent, engine.deliver())
+        assertEquals(1, fake.applied)
+        assertTrue(db.syncStore().queue().isEmpty())
+    }
+
+    @Test
+    fun familyCleanupAndOfflineUndoSurviveRestart() = runBlocking {
+        val engine = open()
+        val repo = ShoppingListRepository(db)
+        val milk = (repo.addItem("Молоко") as ItemWriteResult.Saved).item
+        engine.connect(scope)
+        assertEquals(Delivery.Sent, engine.deliver())
+        repo.setPurchased(milk.id, true)
+        val deleted = (repo.startNewSheet() as NewSheetResult.Cleared).deleted
+        assertEquals(1, deleted.size)
+        assertEquals(1, repo.history.count(0, Long.MAX_VALUE))
+        assertTrue(db.shoppingItemDao().itemsToClear(false).isEmpty())
+        assertEquals(1, repo.restoreItems(deleted).restoredCount)
+        assertEquals(0, repo.restoreItems(deleted).restoredCount)
+        val fresh = db.shoppingItemDao().itemsToClear(false).single()
+        assertNotEquals(milk.id, fresh.id)
+        db.close()
+        val resumed = open()
+        resumed.connect(scope)
+        assertEquals(listOf("patch","clear","undo"), db.syncStore().queue().map {
+            JSONObject(it.payload).getString("type")
+        })
+        assertEquals(fresh, db.shoppingItemDao().itemsToClear(false).single())
+        val next = ShoppingListRepository(db)
+        val cleared = next.clearPurchased()
+        assertEquals(1, cleared.size)
+        assertEquals(1, next.history.count(0, Long.MAX_VALUE))
+        assertEquals(1, next.restoreItems(cleared).restoredCount)
+        val single = next.deleteItem(db.shoppingItemDao().itemsToClear(false).single().id)!!
+        assertEquals(1, next.restoreItems(listOf(single)).restoredCount)
+        active = null
+        assertEquals(Delivery.Blocked, resumed.deliver())
+    }
+
+    @Test
+    fun staleSnapshotAndUnsentEdits() = runBlocking {
+        val engine = open()
+        val repo = ShoppingListRepository(db)
+        val item = (repo.addItem("Хлеб") as ItemWriteResult.Saved).item
+        engine.connect(scope)
+        assertEquals(Delivery.Sent, engine.deliver())
+        val imported = JSONObject(fake.lastReply.toString())
+        repo.editItem(item.id, item.displayName, "2", "шт.", "")
+        val remote = JSONObject(imported.toString()).put("revision", 2)
+        remote.getJSONArray("items").getJSONObject(0).put("note", "свежий")
+        assertTrue(engine.receive(scope, remote))
+        assertTrue(engine.receive(scope, imported))
+        val current = db.shoppingItemDao().findById(item.id)!!
+        assertEquals("2", current.quantity)
+        assertEquals("свежий", current.note)
+        assertEquals(1, db.syncStore().queue().size)
+        assertEquals(2L, db.syncStore().profile()!!.revision)
+        active = scope.copy(membershipId = "replaced")
+        assertFalse(engine.receive(scope, remote.put("revision", 3)))
+    }
+
+    @Test
+    fun familyLimitCountsPurchasedAndRollsBackWholeGroup() = runBlocking {
+        val engine = open()
+        val repo = ShoppingListRepository(db)
+        val milk = (repo.addItem("Молоко") as ItemWriteResult.Saved).item
+        repo.setPurchased(milk.id, true)
+        val dao = db.shoppingItemDao()
+        val row = dao.findById(milk.id)!!
+        db.withTransaction {
+            repeat(198) {
+                dao.insert(row.copy(id = UUID.randomUUID().toString(), displayName = "Товар $it",
+                    nameKey = "товар $it", productId = null, sortKey = it.toLong() + 1,
+                    isPurchased = false, currentPurchaseHistoryId = null))
+            }
+        }
+        val historyId = row.currentPurchaseHistoryId!!
+        repo.deleteItem(milk.id)
+        repo.addItem("Хлеб")
+        val cheese = (repo.addItem("Сыр") as ItemWriteResult.Saved).item
+        repo.setPurchased(cheese.id, true)
+        assertEquals(200, dao.itemsToClear(false).size)
+        val set = ProductSetDraft(name = "Завтрак", ingredients = listOf(
+            IngredientDraft(PurchaseDraftRow("Чай", "Чай", "", "", null))))
+        repo.saveProductSet(set)
+        val template = db.productSetDao().all().single()
+        engine.connect(scope)
+        val store = db.syncStore()
+        val removed = repo.deleteItem(cheese.id)!!
+        val pear = (repo.addItem("Груша") as ItemWriteResult.Saved).item
+        repo.setPurchased(pear.id, true)
+        val before = store.queue()
+        val rows = dao.itemsToClear(false)
+        suspend fun denied(source: String, action: suspend () -> Unit) {
+            val failure = runCatching { action() }.exceptionOrNull()
+            assertTrue("$source: $failure", failure is FamilyListFull)
+            assertEquals(before, store.queue())
+            assertEquals(rows, dao.itemsToClear(false))
+        }
+        denied("keyboard") { repo.addItem("Яблоко") }
+        denied("voice") { repo.addPurchases(listOf(PurchaseAddition("Сок", voiceLabel = "Сок"))) }
+        denied("set") { repo.addPurchases(listOf(PurchaseAddition("Чай",
+            sourceSet = SetIngredientSource(template.set.id, template.set.name,
+                template.items.single().id, false)))) }
+        denied("history") { repo.repeatPurchases(listOf(historyId)) }
+        denied("undo") { repo.restoreItem(removed) }
+        val bread = rows.single { it.displayName == "Хлеб" }
+        repo.setPurchased(bread.id, true)
+        assertTrue(repo.addItem("Хлеб", bread.productId) is ItemWriteResult.Repeated)
+        assertEquals(200, dao.itemsToClear(false).size)
+        repo.deleteItem(bread.id)
+        val prior = store.queue()
+        val saved = dao.itemsToClear(false)
+        val products = db.userCatalogDao().products()
+        val group = listOf("Новинка А", "Новинка Б").map { PurchaseAddition(it) }
+        assertTrue(runCatching { repo.addPurchases(group) }.exceptionOrNull() is FamilyListFull)
+        assertEquals(prior, store.queue())
+        assertEquals(saved, dao.itemsToClear(false))
+        assertEquals(products, db.userCatalogDao().products())
+        assertTrue(repo.addItem("Яблоко") is ItemWriteResult.Saved)
+        assertEquals(200, dao.itemsToClear(false).size)
+    }
+
+    @Test
+    fun restartDuringRecoveryAndUndoUseOnlyFreshOperations() = runBlocking {
+        val engine = open()
+        val repo = ShoppingListRepository(db)
+        engine.connect(scope)
+        engine.deliver()
+        val store = db.syncStore()
+        val extra = (repo.addItem("Хлеб") as ItemWriteResult.Saved).item
+        val head = store.head()!!
+        val hash = "a".repeat(64)
+        store.update(head.copy(failure = "FULL:$hash", attempts = 1))
+        val deleted = repo.deleteItem(extra.id)!!
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var corrupt = false
+        val provider = object : SyncProvider by fake {
+            override suspend fun recover(profile: Profile, operation: JSONObject, hash: String): JSONObject {
+                started.complete(Unit)
+                release.await()
+                return JSONObject(fake.lastReply.toString()).put("acknowledgements", JSONArray())
+                    .put("cancellation", JSONObject().put("clientId", profile.importId)
+                        .put("operationId", head.operationId).put("id", extra.id)
+                        .put("sequence", profile.sequence + 1).put("hash", if (corrupt) "wrong" else hash))
+            }
+        }
+        fun recovering() = SyncEngine(context, db, provider, { active }, { now }, { session })
+        val inFlight = async { recovering().deliver() }
+        started.await()
+        assertEquals(Delivery.Waiting, recovering().deliver())
+        assertTrue(repo.restoreItem(deleted) is ItemWriteResult.Saved)
+        val fresh = db.shoppingItemDao().itemsToClear(false).single()
+        assertNotEquals(extra.id, fresh.id)
+        val queue = store.queue()
+        assertEquals(3, queue.size)
+        assertEquals("add", JSONObject(queue.last().payload).getString("type"))
+        session++
+        release.complete(Unit)
+        assertEquals(Delivery.Blocked, inFlight.await())
+        assertEquals(queue, store.queue())
+        db.close()
+        open()
+        val resumed = recovering()
+        assertEquals(Delivery.Waiting, resumed.deliver())
+        now += 90_001
+        corrupt = true
+        assertTrue(runCatching { resumed.deliver() }.isFailure)
+        assertEquals(queue.map { it.payload }, db.syncStore().queue().map { it.payload })
+        assertEquals(1L, db.syncStore().profile()!!.sequence)
+        now += 90_001
+        corrupt = false
+        val backup = java.io.File(context.noBackupFilesDir, "recovery-${head.operationId}.json")
+        try {
+            assertEquals(Delivery.Sent, resumed.deliver())
+            assertTrue(backup.exists())
+            assertEquals(listOf(queue.last()), db.syncStore().queue())
+            assertEquals(Delivery.Sent, resumed.deliver())
+            assertEquals(2L, db.syncStore().profile()!!.sequence)
+            assertEquals(fresh.id, db.shoppingItemDao().itemsToClear(false).single().id)
+            assertTrue(db.syncStore().queue().isEmpty())
+        } finally {
+            backup.delete()
+        }
+    }
+
+    @Test
+    fun unsafeDependenciesAndUnknownFailurePreserveQueue() = runBlocking {
+        val engine = open()
+        val repo = ShoppingListRepository(db)
+        val milk = (repo.addItem("Молоко") as ItemWriteResult.Saved).item
+        engine.connect(scope)
+        engine.deliver()
+        val store = db.syncStore()
+        val extra = (repo.addItem("Хлеб") as ItemWriteResult.Saved).item
+        val head = store.head()!!
+        val rejected = head.copy(failure = "FULL:" + "a".repeat(64), attempts = 1)
+        store.update(rejected)
+        repo.moveItem(extra.id, milk.id)
+        repo.setPurchased(extra.id, true)
+        repo.deleteItem(extra.id)
+        val queue = store.queue()
+        assertNull(store.cancellation(rejected))
+        assertEquals(Delivery.Blocked, engine.deliver())
+        assertEquals(queue, store.queue())
+        assertEquals(1, repo.history.count(0, Long.MAX_VALUE))
+        val clear = queue.last()
+        val patch = queue.single { JSONObject(it.payload).optJSONObject("fields")?.has("purchased") == true }
+        val order = queue.single { JSONObject(it.payload).getString("type") == "order" }
+        for (dependent in listOf(patch, order)) {
+            store.cancelRejected(listOf(patch.operationId, order.operationId))
+            store.insert(dependent)
+            assertNull(store.cancellation(rejected))
+        }
+        store.cancelRejected(listOf(order.operationId))
+        val group = JSONObject(clear.payload).put("ids", JSONArray(listOf(extra.id, milk.id)))
+        store.update(clear.copy(payload = group.toString()))
+        assertNull(store.cancellation(rejected))
+        store.update(clear)
+        store.update(rejected.copy(failure = "INVALID_ARGUMENT"))
+        val unchanged = store.queue()
+        assertEquals(Delivery.Blocked, engine.deliver())
+        assertEquals(unchanged, store.queue())
+    }
+
+    @Test
+    fun oversizedImportPreservesLocalListAndBackup() = runBlocking {
+        open()
+        val repo = ShoppingListRepository(db)
+        val row = (repo.addItem("Молоко") as ItemWriteResult.Saved).item
+        val items = db.shoppingItemDao()
+        val original = items.findById(row.id)!!
+        val first = UUID.randomUUID().toString()
+        val engine = SyncEngine(context, db, FirebaseSyncProvider(
+            com.google.firebase.auth.FirebaseAuth.getInstance(),
+            com.google.firebase.functions.FirebaseFunctions.getInstance("me-west1"),
+        ), { active })
+        val files = context.noBackupFilesDir.listFiles().orEmpty().toSet()
+        try {
+            db.withTransaction {
+                repeat(200) { index ->
+                    items.insert(original.copy(id = if (index == 0) first else UUID.randomUUID().toString()))
+                }
+            }
+            assertTrue(runCatching { engine.connect(scope) }.exceptionOrNull() is Rejected)
+            assertEquals(201, items.itemsToClear(false).size)
+            assertTrue(repo.addItem("Локальная покупка") is ItemWriteResult.Saved)
+            assertEquals(202, items.itemsToClear(false).size)
+            items.delete(items.itemsToClear(false).first { it.displayName == "Локальная покупка" }.id)
+            assertTrue(db.syncStore().queue().isEmpty())
+            assertNull(db.syncStore().profile())
+            val backup = context.noBackupFilesDir.listFiles().orEmpty().single { it !in files && it.name.startsWith("before-") }
+            assertTrue(backup.length() > 32)
+            items.delete(first)
+            assertEquals(200, items.itemsToClear(false).size)
+            engine.connect(scope)
+            assertEquals(1, db.syncStore().queue().size)
+            assertTrue(backup.exists())
+        } finally {
+            context.noBackupFilesDir.listFiles().orEmpty().singleOrNull { it !in files && it.name.startsWith("before-") }?.delete()
+        }
+    }
+
     private class TestProvider : SyncProvider {
+        lateinit var lastReply: JSONObject
         var sharedId: String? = null
         var deny = false
         var calls = 0
@@ -200,7 +592,13 @@ class SyncTest {
         private val receipts = mutableMapOf<String, JSONObject>()
         private val items = JSONArray()
 
-        override suspend fun exchange(scope: Scope, operation: JSONObject): JSONObject {
+        override suspend fun events(scope: Scope, after: Long, through: Long): List<JSONObject> {
+            started.complete(Unit)
+            resume.await()
+            return emptyList()
+        }
+
+        override suspend fun exchange(profile: Profile, operation: JSONObject): JSONObject {
             calls++
             if (deny) throw Rejected("denied")
             val id = operation.getString("operationId")
@@ -230,8 +628,9 @@ class SyncTest {
                 loseReply = false
                 throw IOException("lost reply")
             }
-            return JSONObject().put("protocol", 1).put("revision", applied)
+            lastReply = JSONObject().put("protocol", 2).put("revision", applied)
                 .put("acknowledgements", JSONArray().put(receipt)).put("items", items)
+            return lastReply
         }
     }
 }

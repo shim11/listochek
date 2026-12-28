@@ -12,6 +12,11 @@ import com.vishnya.listochek.data.local.ProductSetItem
 import com.vishnya.listochek.data.local.ProductSetTemplate
 import androidx.room.withTransaction
 import com.vishnya.listochek.data.sync.capture
+import com.vishnya.listochek.data.sync.encode
+import com.vishnya.listochek.data.sync.addedId
+import com.vishnya.listochek.data.sync.operation
+import com.vishnya.listochek.data.sync.pending
+import org.json.JSONArray
 import com.vishnya.listochek.data.catalog.AliasProblem
 import com.vishnya.listochek.data.catalog.AliasValidation
 import com.vishnya.listochek.data.catalog.CatalogEdits
@@ -42,6 +47,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+internal class FamilyListFull : Exception()
+
 internal sealed interface ItemWriteResult {
     data class Saved(val item: ShoppingItem) : ItemWriteResult
     data class Duplicate(val item: ShoppingItem) : ItemWriteResult
@@ -50,7 +57,12 @@ internal sealed interface ItemWriteResult {
     data object Missing : ItemWriteResult
 }
 
-internal data class DeletedShoppingItem(val row: ShoppingItemEntity, val existingNamesakes: Set<String>) {
+internal data class Deletion(val client: String, val operation: String, val rejectedAdd: Boolean = false)
+internal data class DeletedShoppingItem(
+    val row: ShoppingItemEntity,
+    val existingNamesakes: Set<String>,
+    val deletion: Deletion? = null,
+) {
     val item: ShoppingItem get() = row.toItem()
 }
 
@@ -62,18 +74,25 @@ internal data class CatalogDeletion(
     val affectedSets: List<String> = emptyList(),
 )
 
+internal data class SheetSelection(
+    val client: String,
+    val revision: Long,
+    val rows: List<ShoppingItemEntity>,
+)
+
 internal sealed interface NewSheetResult {
-    data class ConfirmationRequired(val activeCount: Int) : NewSheetResult
-    data class Cleared(val deleted: List<DeletedShoppingItem>) : NewSheetResult
+    data class ConfirmationRequired(val activeCount: Int, val selection: SheetSelection? = null) : NewSheetResult
+    data class Cleared(val deleted: List<DeletedShoppingItem>, val skipped: Int = 0) : NewSheetResult
 }
 
 internal data class RestoreItemsResult(val restoredCount: Int, val firstDuplicate: ShoppingItem?)
 
 internal class ShoppingListRepository(
-    private val database: ShoppingListDatabase,
+    internal val database: ShoppingListDatabase,
     private val settings: CatalogSettings = CatalogSettings(),
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
+    internal var coordinator: com.vishnya.listochek.data.sync.SyncCoordinator? = null
     private val dao = database.shoppingItemDao()
     private val catalogDao = database.userCatalogDao()
     private val corrections = database.voiceCorrectionDao()
@@ -204,19 +223,33 @@ internal class ShoppingListRepository(
         catalogDao.aliases(), catalogDao.preferences(),
     )
 
-    private suspend fun <T> changeItems(block: suspend () -> T): T = database.withTransaction {
-        val store = database.syncStore()
-        val profile = store.profile() ?: return@withTransaction block()
-        check(database.syncScope() == profile.scope)
-        val before = dao.itemsToClear(false)
-        val result = block()
-        check(database.syncScope() == profile.scope)
-        store.capture(profile, catalog(), before, dao.itemsToClear(false))
-        result
+    private suspend fun <T> changeItems(block: suspend () -> T): T {
+        val started = com.vishnya.listochek.data.sync.SyncLog.now()
+        val result = database.withTransaction {
+            val store = database.syncStore()
+            val profile = store.profile() ?: return@withTransaction block()
+            check(database.syncScope() == profile.scope)
+            val before = dao.itemsToClear(false)
+            val value = block()
+            check(database.syncScope() == profile.scope)
+            val after = dao.itemsToClear(false)
+            if (after.size > 200 && after.size > before.size) throw FamilyListFull()
+            store.capture(profile, catalog(), before, after)
+            value
+        }
+        if (coordinator != null) com.vishnya.listochek.data.sync.SyncLog.event("local_commit", start = started)
+        return result
     }
 
-    private suspend fun initialize() = initialization.withLock {
+    internal suspend fun initialize() = initialization.withLock {
         if (initialized) return@withLock
+        // Наблюдение за готовым списком не требует авторизации для записи.
+        if (dao.unlinkedItems().isEmpty()) {
+            initialized = true
+            return@withLock
+        }
+        val profile = database.syncStore().profile()
+        if (profile != null && database.syncScope() != profile.scope) return@withLock
         changeItems {
             val unlinked = dao.unlinkedItems()
             if (unlinked.isEmpty()) return@changeItems
@@ -484,7 +517,8 @@ internal class ShoppingListRepository(
                         corrections.save(entry)
                         voiceChanges[lookup] = VoiceCorrectionChange(previous, entry)
                     }
-                    val placement = if (planned.size == 1 && duplicate != null &&
+                    val placement = if (duplicate != null && database.syncStore().profile() != null) duplicate.sortKey
+                    else if (planned.size == 1 && duplicate != null &&
                         (firstActive == null || firstActive.id == duplicate.id)) duplicate.sortKey else sortKey
                     sortKey++
                     val nextQuantity = if (snapshot != null || sourceSet != null) addition.quantity else addition.quantity ?: duplicate?.quantity
@@ -573,6 +607,7 @@ internal class ShoppingListRepository(
     }
 
     suspend fun undoPurchases(saved: PurchaseGroupResult.Saved): PurchaseUndoResult = changeItems {
+        check(database.syncStore().profile() == null)
         val currentRows = dao.itemsToClear(purchasedOnly = false)
         val rowsById = currentRows.associateBy { it.id }
         val eligible = saved.changes.filter { rowsById[it.after.id] == it.after }.toMutableList()
@@ -727,7 +762,7 @@ internal class ShoppingListRepository(
                 categoryId = categoryId,
             )
             dao.update(edited)
-            current.currentPurchaseHistoryId?.let { history.find(it) }?.let { purchase ->
+            if (database.syncStore().profile() == null) current.currentPurchaseHistoryId?.let { history.find(it) }?.let { purchase ->
                 val categoryName = if (categoryId == current.categoryId) purchase.categoryName
                     else catalog().category(categoryId)?.label
                 history.update(edited.purchaseSnapshot(purchase.id, purchase.purchasedAt, categoryName).copy(
@@ -739,13 +774,13 @@ internal class ShoppingListRepository(
         }
     }
 
-    private suspend fun newProduct(name: String): String {
+    internal suspend fun newProduct(name: String): String {
         val id = "user:${UUID.randomUUID()}"
         catalogDao.insert(UserProduct(id, name))
         return id
     }
 
-    private suspend fun newCategory(name: String): String {
+    internal suspend fun newCategory(name: String): String {
         val id = "user:${UUID.randomUUID()}"
         catalogDao.insert(UserCategory(id, name, itemNameKey(name)))
         return id
@@ -787,7 +822,7 @@ internal class ShoppingListRepository(
         return if (history.find(link)?.shoppingItemId == row.id) row else row.copy(currentPurchaseHistoryId = null)
     }
 
-    private fun ShoppingItemEntity.purchaseSnapshot(purchaseId: String, time: Long, category: String?) =
+    internal fun ShoppingItemEntity.purchaseSnapshot(purchaseId: String, time: Long, category: String?) =
         PurchaseHistoryEntity(
             purchaseId, id, productId, displayName, nameKey,
             productId?.let { "product:" + it } ?: "name:" + nameKey,
@@ -795,10 +830,32 @@ internal class ShoppingListRepository(
             time, null, null, time, time,
         )
 
-    suspend fun deleteItem(id: String): DeletedShoppingItem? = changeItems {
-        val current = dao.findById(id) ?: return@changeItems null
-        dao.delete(id)
-        captureDeletion(current)
+    suspend fun deleteItem(id: String): DeletedShoppingItem? = database.withTransaction {
+        val current = dao.findById(id) ?: return@withTransaction null
+        removeRows(listOf(current)).single()
+    }
+
+    private suspend fun removeRows(
+        rows: List<ShoppingItemEntity>,
+        cutoff: Long? = null,
+    ): List<DeletedShoppingItem> {
+        if (rows.isEmpty()) return emptyList()
+        val store = database.syncStore()
+        val profile = store.profile()
+        val deletion = if (profile != null) {
+            check(database.syncScope() == profile.scope && rows.size <= 200)
+            val operation = profile.operation("clear")
+                .put("ids", JSONArray(rows.map { it.id }))
+                .put("cutoff", cutoff ?: profile.revision)
+            store.insert(profile.pending(operation))
+            val head = store.head()
+            val rejectedAdd = rows.size == 1 && head?.fullHash != null && head.addedId() == rows.single().id
+            Deletion(profile.importId, operation.getString("operationId"), rejectedAdd)
+        } else null
+        for (row in rows) dao.delete(row.id)
+        if (profile == null) return rows.map { captureDeletion(it) }
+        check(database.syncScope() == profile.scope)
+        return rows.map { DeletedShoppingItem(it, emptySet(), deletion) }
     }
 
     suspend fun catalogDeletion(productId: String): CatalogDeletion? {
@@ -818,6 +875,8 @@ internal class ShoppingListRepository(
             if (catalogDao.findProduct(productId) == null || sets.usingProduct(productId).isNotEmpty()) {
                 return@changeItems false
             }
+            if (database.syncStore().profile() != null && dao.itemsForProduct(productId).isNotEmpty())
+                return@changeItems false
             dao.deleteForProduct(productId)
             catalogDao.deleteAliases(productId)
             corrections.deleteForProduct(productId)
@@ -829,22 +888,33 @@ internal class ShoppingListRepository(
 
     suspend fun clearPurchased(): List<DeletedShoppingItem> {
         initialize()
-        return changeItems {
-            val rows = dao.itemsToClear(purchasedOnly = true)
-            if (rows.isEmpty()) return@changeItems emptyList()
-            dao.clearItems(purchasedOnly = true)
-            rows.map { captureDeletion(it) }
-        }
+        return database.withTransaction { removeRows(dao.itemsToClear(purchasedOnly = true)) }
     }
 
-    suspend fun startNewSheet(confirmedActiveCount: Int? = null): NewSheetResult {
+    suspend fun startNewSheet(
+        confirmedActiveCount: Int? = null,
+        selection: SheetSelection? = null,
+        carry: Boolean = false,
+    ): NewSheetResult {
         initialize()
-        return changeItems {
+        return database.withTransaction {
             val rows = dao.itemsToClear(purchasedOnly = false)
-            val activeCount = rows.count { !it.isPurchased }
-            if (activeCount > 0 && activeCount != confirmedActiveCount) {
-                return@changeItems NewSheetResult.ConfirmationRequired(activeCount)
+            val profile = database.syncStore().profile()
+            if (selection != null) {
+                check(profile?.importId == selection.client && database.syncScope() == profile.scope)
+                val original = selection.rows.associateBy { it.id }
+                val targets = rows.filter { original[it.id] == it && (!carry || it.isPurchased) }
+                val expected = selection.rows.count { !carry || it.isPurchased }
+                return@withTransaction NewSheetResult.Cleared(
+                    removeRows(targets, selection.revision), skipped = expected - targets.size,
+                )
             }
+            val activeCount = rows.count { !it.isPurchased }
+            if (activeCount > 0 && (profile != null || activeCount != confirmedActiveCount)) {
+                val frozen = profile?.let { SheetSelection(it.importId, it.revision, rows) }
+                return@withTransaction NewSheetResult.ConfirmationRequired(activeCount, frozen)
+            }
+            if (profile != null) return@withTransaction NewSheetResult.Cleared(removeRows(rows))
             if (rows.isNotEmpty()) dao.clearItems(purchasedOnly = false)
             NewSheetResult.Cleared(rows.map { DeletedShoppingItem(it, emptySet()) })
         }
@@ -866,7 +936,14 @@ internal class ShoppingListRepository(
         }
     }
 
-    suspend fun restoreItems(deleted: List<DeletedShoppingItem>): RestoreItemsResult = changeItems {
+    suspend fun restoreItems(deleted: List<DeletedShoppingItem>): RestoreItemsResult = database.withTransaction {
+        val store = database.syncStore()
+        val profile = store.profile()
+        val deletion = deleted.firstOrNull()?.deletion
+        if (profile?.importId != deletion?.client || deleted.any { it.deletion != deletion } ||
+            (profile != null && database.syncScope() != profile.scope)) {
+            return@withTransaction RestoreItemsResult(0, null)
+        }
         var firstDuplicate: ShoppingItem? = null
         // Проверяем конфликты до вставки, чтобы сохранить дубли, уже существовавшие в старой базе.
         val eligible = deleted.mapNotNull { (row, existingNamesakes) ->
@@ -883,6 +960,25 @@ internal class ShoppingListRepository(
                 if (firstDuplicate == null) firstDuplicate = duplicate.toItem()
                 null
             }
+        }
+        if (profile != null && deletion != null) {
+            if (eligible.isNotEmpty() && dao.itemsToClear(false).size + eligible.size > 200) throw FamilyListFull()
+            val fresh = eligible.map { UUID.randomUUID().toString() }
+            val operation = profile.operation("undo").put("source", deletion.operation)
+                .put("ids", JSONArray(eligible.map { it.id })).put("fresh", JSONArray(fresh))
+            for ((index, row) in eligible.withIndex()) {
+                dao.insert(withExistingPurchaseLink(row).copy(id = fresh[index]))
+            }
+            if (eligible.isNotEmpty()) {
+                if (deletion.rejectedAdd) {
+                    // У отклонённой строки нет серверной записи для Undo. Возвращаем её как новый товар.
+                    val row = eligible.single().copy(id = fresh.single())
+                    val add = profile.operation("add").put("items", JSONArray().put(catalog().encode(row)))
+                    store.insert(profile.pending(add))
+                } else store.insert(profile.pending(operation))
+            }
+            check(database.syncScope() == profile.scope)
+            return@withTransaction RestoreItemsResult(eligible.size, firstDuplicate)
         }
         // Сохраняем позиции снимка. При коллизии освобождаем ключ, сохраняя порядок остальных строк.
         for ((sortKey, rows) in eligible.groupBy { it.sortKey }.toSortedMap()) {

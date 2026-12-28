@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
+import { getApp } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 
 const maxItems = 200;
-const maxRetired = 512;
-const maxReceipts = 1024;
+const maxSnapshotBytes = 900 * 1024;
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const identity = ["productId", "name", "key", "categoryId", "categoryName", "setId", "setName", "ingredientId"];
 const fields = [...identity, "quantity", "unit", "note", "purchased", "order"];
@@ -12,9 +12,9 @@ type Row = {
   id: string; productId: string|null; name: string; key: string; categoryId: string; categoryName: string;
   setId: string|null; setName: string|null; ingredientId: string|null; quantity: string|null;
   unit: string|null; note: string|null; purchased: boolean; order: number;
-  eventId: string|null; versions: Record<string, number>; revision: number;
+  eventId: string|null; versions: Record<string, number>; revision: number; writer?: string; prior?: number;
 };
-type Operation = { operationId: string; base: number; type: string; items?: Row[]; id?: string; fields?: Partial<Row> };
+type Operation = { operationId: string; base: number; type: string; items?: Row[]; ids?: string[]; id?: string; fields?: Partial<Row>; cutoff?: number; source?: string; fresh?: string[] };
 
 function invalid(): never { throw new HttpsError("invalid-argument", "Invalid sync request"); }
 function capacity(): never { throw new HttpsError("failed-precondition", "List capacity reached"); }
@@ -54,8 +54,13 @@ function validateFields(row: Record<string, unknown>, partial: boolean) {
   if (!row.setId && (row.ingredientId || row.setName)) invalid();
 }
 function validate(data: any): Operation[] {
-  object(data, ["protocol","familyId","membershipId","operations"]);
-  if (data.protocol !== 1 || typeof data.familyId !== "string" || !/^[a-zA-Z0-9]{20}$/.test(data.familyId)) invalid();
+  const sequenced = data.protocol === 2;
+  object(data, ["protocol","familyId","membershipId","operations", ...(sequenced ? ["clientId","sequence"] : []), ...("recover" in data ? ["recover"] : [])]);
+  if (sequenced) {
+    id(data.clientId);
+    if (!Number.isSafeInteger(data.sequence) || data.sequence < 1) invalid();
+  }
+  if ((!sequenced && data.protocol !== 1) || typeof data.familyId !== "string" || !/^[a-zA-Z0-9]{20}$/.test(data.familyId)) invalid();
   id(data.membershipId);
   const ops = data.operations;
   if (!Array.isArray(ops) || !ops.length || ops.length > 20) invalid();
@@ -75,6 +80,24 @@ function validate(data: any): Operation[] {
         ids.add(target);
         validateFields(values, false);
       }
+    } else if (op?.type === "clear" || op?.type === "undo") {
+      if (!sequenced || ops.length !== 1) invalid();
+      const undo = op.type === "undo";
+      object(op, [...common, "ids", ...(undo ? ["source", "fresh"] : ["cutoff"])]);
+      if (!Array.isArray(op.ids) || !op.ids.length || op.ids.length > maxItems ||
+          new Set(op.ids).size !== op.ids.length) invalid();
+      op.ids.forEach(id);
+      if (undo) {
+        id(op.source);
+        if (op.source === op.operationId || !Array.isArray(op.fresh) || op.fresh.length !== op.ids.length ||
+            new Set([...op.ids, ...op.fresh]).size !== 2 * op.ids.length) invalid();
+        op.fresh.forEach(id);
+      } else if (!Number.isSafeInteger(op.cutoff) || op.cutoff < 0 || op.cutoff > op.base) invalid();
+    } else if (op?.type === "order") {
+      object(op, [...common,"ids"]);
+      if (!Array.isArray(op.ids) || !op.ids.length || op.ids.length > maxItems ||
+          new Set(op.ids).size !== op.ids.length) invalid();
+      op.ids.forEach(id);
     } else if (op?.type === "patch") {
       object(op, [...common,"id","fields"]);
       id(op.id);
@@ -88,6 +111,8 @@ function validate(data: any): Operation[] {
     if (seen.has(op.operationId) || !Number.isSafeInteger(op.base) || op.base < 0) invalid();
     seen.add(op.operationId);
   }
+  if ("recover" in data && (!sequenced || ops.length !== 1 || ops[0].type !== "add" ||
+      typeof data.recover !== "string" || !/^[a-f0-9]{64}$/.test(data.recover))) invalid();
   return ops;
 }
 
@@ -130,12 +155,32 @@ export const familySync = onCall({
   if (!uid) throw new HttpsError("unauthenticated", "Sign in required");
   if (uid.includes("/") || uid === "." || uid === ".." || request.rawRequest.rawBody.length > 256*1024) invalid();
   const ops = validate(request.data);
-  const {familyId, membershipId} = request.data;
+  const {familyId, membershipId, protocol, clientId, sequence} = request.data;
+  const sequenced = protocol === 2;
+  const {recover, ...batch} = request.data;
+  const batchHash = digest(batch);
+  if (recover !== undefined && recover !== batchHash) invalid();
   const db = getFirestore();
+  const demo = process.env.FUNCTIONS_EMULATOR === "true" &&
+    getApp().options.projectId === "demo-listochek" && process.env.LISTOCHEK_TEST_PILOT !== "true";
+  if (!demo && (protocol !== 2 || request.auth?.token.firebase.sign_in_provider !== "google.com"))
+    throw new HttpsError("permission-denied", "Pilot access required");
   const family = db.doc("families/" + familyId);
   const state = family.collection("sync").doc("list");
   const quota = db.collection("syncQuotas").doc(uid);
+  const diagnostic = process.env.FUNCTIONS_EMULATOR === "true";
+  const trace = diagnostic ? createHash("sha256").update(ops[0].operationId).digest("hex").slice(0, 12) : "";
+  const started = Date.now();
+  if (diagnostic) console.info("ListochekSync event=start op=" + trace + " atMs=" + started);
+  let attemptsCount = 0;
   const result = await db.runTransaction(async tx => {
+    ++attemptsCount;
+    if (!demo) {
+      const pilot = (await tx.get(db.doc("syncAccess/pilot"))).data();
+      if (!pilot || pilot.familyId !== familyId || !Object.hasOwn(pilot.members ?? {}, uid) ||
+          pilot.members[uid] !== membershipId)
+        throw new HttpsError("permission-denied", "Pilot access required");
+    }
     const [limit, user, parent, member] = await tx.getAll(quota, db.doc("users/"+uid), family,
       family.collection("members").doc(uid));
     const now = Date.now();
@@ -146,29 +191,76 @@ export const familySync = onCall({
         parent.get("status") !== "active" || parent.get("protocolVersion") !== 1 ||
         member.get("uid") !== uid || member.get("membershipId") !== membershipId ||
         !["member", "owner"].includes(member.get("role"))) {
-      charge();
+      if (demo) charge();
       return null;
     }
     const meta = await tx.get(state);
     if (meta.exists && (meta.get("protocol") !== 1 || meta.get("initialized") !== true)) invalid();
-    const receipts = await tx.getAll(...ops.map(op => family.collection("receipts").doc(op.operationId)));
-    const active = await tx.get(family.collection("items"));
-    const rows = new Map(active.docs.map(d => {
-      const {updatedAt, ...values} = d.data();
-      return [d.id, values as Row];
-    }));
-    const targets = new Set(ops.flatMap(op => op.items?.map(row => row.id) ?? [op.id!]));
+    // A client advances only after committing the previous reply locally.
+    const checkpoint = sequenced ? await tx.get(family.collection("clients").doc(clientId)) : null;
+    const previous = checkpoint?.get("sequence") ?? 0;
+    if (checkpoint?.exists && (checkpoint.get("uid") !== uid || checkpoint.get("membershipId") !== membershipId))
+      throw new HttpsError("permission-denied", "Client belongs to another membership");
+    if (sequenced && (sequence < previous || sequence > previous + 1))
+      throw new HttpsError("out-of-range", "Outdated client sequence");
+    if (sequenced && previous === 0 && ops[0].type !== "import") invalid();
+    const receipts = sequenced ? [] : await tx.getAll(...ops.map(op => family.collection("receipts").doc(op.operationId)));
+    const snapshot = meta.get("snapshot");
+    const initial: Row[] = snapshot ? JSON.parse(snapshot) : meta.exists ?
+      (await tx.get(family.collection("items"))).docs.map(d => {
+        const {updatedAt, ...values} = d.data();
+        return values as Row;
+      }) : [];
+    const rows = new Map(initial.map(row => [row.id, row]));
+    let eventRevision = meta.get("eventRevision") ?? 0;
+    const ordered = () => [...rows.values()].sort((a,b) => a.order-b.order || a.id.localeCompare(b.id));
+    const response = (revision: number, acknowledgements: unknown[]) =>
+      ({protocol, revision, eventRevision, acknowledgements, items:ordered()});
+    if (sequenced && sequence === previous) {
+      if (checkpoint!.get("hash") !== batchHash) invalid();
+      charge();
+      return response(meta.get("revision"), checkpoint!.get("acknowledgements"));
+    }
+    // Only a new sequence may advance the list. Exact import retries already returned the saved ACK.
+    if (sequenced && previous > 0 && ops[0].type === "import") invalid();
+    const targets = new Set(ops.flatMap(op => op.items?.map(row => row.id) ?? op.ids ?? [op.id!]));
     const retired = new Map<string,string|null>();
+    const deleted = new Map<string, FirebaseFirestore.DocumentSnapshot>();
+    for (const op of ops) for (const key of op.fresh ?? []) targets.add(key);
     if (targets.size) {
       const docs = await tx.getAll(...[...targets].map(key => family.collection("retired").doc(key)));
-      for (const doc of docs) if (doc.exists) retired.set(doc.id, doc.get("alias"));
+      for (const doc of docs) if (doc.exists) {
+        retired.set(doc.id, doc.get("alias"));
+        if (doc.get("removed")) deleted.set(doc.id, doc);
+      }
     }
+    // A delayed delivery must not take the still available sequence after space is freed.
+    const cancelled: string[] = checkpoint?.get("cancelled") ?? [];
+    if (!Array.isArray(cancelled) || cancelled.some(hash => !/^[a-f0-9]{64}$/.test(hash))) invalid();
+    if (recover !== undefined) {
+      if (!checkpoint?.exists || !meta.exists || !Number.isSafeInteger(previous) || previous < 1 ||
+          !/^[a-f0-9]{64}$/.test(checkpoint.get("hash")) ||
+          !Array.isArray(checkpoint.get("acknowledgements")) ||
+          !Number.isSafeInteger(meta.get("revision")) || meta.get("revision") < previous ||
+          !Array.isArray(initial) || rows.size !== initial.length || rows.size > maxItems) invalid();
+      const candidate = ops[0].items![0];
+      if (rows.has(candidate.id) || retired.has(candidate.id)) invalid();
+      if (!cancelled.includes(batchHash)) {
+        if (rows.size !== maxItems || ordered().some(row => compatible(row, candidate))) capacity();
+        if (cancelled.length >= 200) capacity();
+        tx.update(checkpoint.ref, {cancelled: [...cancelled, batchHash]});
+      }
+      charge();
+      return {...response(meta.get("revision"), []), cancellation: {
+        clientId, sequence, hash: batchHash, operationId: ops[0].operationId, id: candidate.id,
+      }};
+    }
+    if (cancelled.includes(batchHash)) invalid();
     let revision = meta.get("revision") ?? 0;
-    let count = meta.get("receipts") ?? 0;
-    let dead = meta.get("retired") ?? 0;
+    let advanced = false;
+
     const changed = new Set<string>();
     const retire = (key: string, alias: string|null) => {
-      if (++dead > maxRetired) capacity();
       retired.set(key, alias);
       tx.create(family.collection("retired").doc(key), {alias, revision});
     };
@@ -177,17 +269,29 @@ export const familySync = onCall({
       for (const key of Object.keys(patch)) versions[key] = revision;
       const eventId = patch.purchased === false ? null :
         purchase && patch.purchased && !row.purchased ? randomUUID() : row.eventId ?? null;
-      rows.set(row.id, {...row, ...patch, eventId, versions, revision});
+      if (row.eventId && !eventId) {
+        eventRevision = revision;
+        tx.create(family.collection("events").doc(randomUUID()), {revision, cancel:row.eventId});
+      } else if (eventId && !row.eventId) {
+        eventRevision = revision;
+        const {versions: _, revision: __, ...item} = row;
+        tx.create(family.collection("events").doc(eventId), {
+          revision, eventId, time:now, item:{...item, ...patch, purchased:true, eventId},
+        });
+      }
+      // Для офлайн-очистки различаем собственные последовательные изменения и чужие.
+      const prior = row.writer === clientId && sequenced ? row.prior ?? 0 : row.revision ?? 0;
+      rows.set(row.id, {...row, ...patch, eventId, versions, revision, writer:clientId ?? "", prior});
       changed.add(row.id);
     };
     const acknowledgements = ops.map((op, index) => {
       const receipt = receipts[index];
       const hash = digest({uid, membershipId, op});
-      if (receipt.exists) {
+      if (receipt?.exists) {
         if (receipt.get("hash") !== hash) invalid();
         return receipt.get("ack");
       }
-      if (++count > maxReceipts) capacity();
+      advanced = true;
       if ((!meta.exists && op.type !== "import") || op.base > revision) invalid();
       ++revision;
       const aliases: Record<string,string> = {};
@@ -208,19 +312,68 @@ export const familySync = onCall({
             else ignored.push(candidate.id);
             continue;
           }
-          const match = [...rows.values()].find(row => compatible(row,candidate));
+          const match = ordered().find(row => compatible(row,candidate));
           if (match) {
             aliases[candidate.id] = match.id;
             retire(candidate.id, match.id);
             update(match, combine(match,candidate), false);
           } else {
-            if (rows.size >= maxItems) capacity();
+            if (rows.size >= maxItems) {
+              if (sequenced && ops.length === 1 && op.type === "add")
+                throw new HttpsError("failed-precondition", "List full", {fullHash: batchHash});
+              capacity();
+            }
             const {id, ...values} = candidate;
             update({id, eventId:null, versions:{}, purchased:false} as Row, {...values, order:order++}, false);
           }
         }
+      } else if (op.type === "clear") {
+        for (const key of op.ids!) {
+          const row = rows.get(key);
+          if (!row || retired.has(key) || (row.revision > op.cutoff! &&
+              (row.writer !== clientId || (row.prior ?? row.revision) > op.cutoff!))) {
+            ignored.push(key);
+            continue;
+          }
+          rows.delete(key);
+          changed.add(key);
+          retired.set(key, null);
+          tx.create(family.collection("retired").doc(key), {
+            alias:null, revision, uid, membershipId, clientId, source:op.operationId, removed:row,
+          });
+        }
+      } else if (op.type === "undo") {
+        for (const [index, key] of op.ids!.entries()) {
+          const doc = deleted.get(key);
+          const fresh = op.fresh![index];
+          const row: Row | undefined = doc?.get("removed");
+          if (!row || doc!.get("alias") !== null || doc!.get("uid") !== uid ||
+              doc!.get("membershipId") !== membershipId || doc!.get("clientId") !== clientId ||
+              doc!.get("source") !== op.source || rows.has(fresh) || retired.has(fresh) ||
+              rows.size >= maxItems || [...rows.values()].some(other => compatible(other,row) ||
+                (row.setId && row.setId === other.setId && row.ingredientId === other.ingredientId))) {
+            ignored.push(key);
+            continue;
+          }
+          // Старый UUID остаётся закрыт для запоздалых patch/delete и всех его aliases.
+          tx.update(doc!.ref, {removed:FieldValue.delete(), restored: fresh});
+          rows.set(fresh, {...row, id:fresh, writer:clientId, prior:0, revision});
+          changed.add(fresh);
+        }
+      } else if (op.ids) {
+        const ids = [...new Set(op.ids.map(key => retired.get(key) ?? key))].filter(key => rows.has(key));
+        const included = new Set(ids);
+        const current = ordered();
+        let index = 0;
+        // Only replace the supplied slots. Concurrent additions retain their position.
+        const reordered = current.map(row => included.has(row.id) ? rows.get(ids[index++])! : row);
+        reordered.forEach((row, order) => {
+          if (row.order !== order) update(row, {order}, false);
+        });
       } else {
-        const row = rows.get(op.id!);
+        const target = retired.get(op.id!) ?? op.id!;
+        const row = rows.get(target);
+        if (row && target !== op.id) aliases[op.id!] = target;
         if (!row) {
           ignored.push(op.id!);
           if (!retired.has(op.id!)) retire(op.id!,null);
@@ -231,12 +384,15 @@ export const familySync = onCall({
         } else update(row,op.fields!,true);
       }
       const ack = {operationId:op.operationId, revision, aliases, ignored};
-      tx.create(receipt.ref, {hash, ack});
+      if (receipt) tx.create(receipt.ref, {hash, ack});
       return ack;
     });
     charge();
-    if (changed.size || count !== meta.get("receipts")) {
-      tx.set(state, {protocol:1, initialized:true, revision, receipts:count, retired:dead, updatedAt:FieldValue.serverTimestamp()});
+    if (advanced) {
+      const snapshot = JSON.stringify(ordered());
+      if (Buffer.byteLength(snapshot) > maxSnapshotBytes) capacity();
+      if (checkpoint) tx.set(checkpoint.ref, {uid, membershipId, sequence, hash:batchHash, acknowledgements});
+      tx.set(state, {protocol:1, initialized:true, revision, eventRevision, snapshot, updatedAt:FieldValue.serverTimestamp()});
       for (const key of changed) {
         const ref = family.collection("items").doc(key);
         const row = rows.get(key);
@@ -244,8 +400,10 @@ export const familySync = onCall({
         else tx.delete(ref);
       }
     }
-    return {protocol:1, revision, acknowledgements, items:[...rows.values()].sort((a,b) => a.order-b.order || a.id.localeCompare(b.id))};
-  }, {maxAttempts:3});
+    return response(revision, acknowledgements);
+  }, {maxAttempts:3}).finally(() => {
+    if (diagnostic) console.info(`ListochekSync event=transaction op=${trace} attempts=${attemptsCount} durationMs=${Date.now()-started}`);
+  });
   if (!result) throw new HttpsError("permission-denied","Active membership required");
   return result;
 });

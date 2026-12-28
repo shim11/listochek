@@ -28,6 +28,7 @@ internal class FirebaseAuthProvider(
     private val credentials = CredentialManager.create(activity.applicationContext)
 
     override suspend fun requestAccount(): Account? {
+        if (com.vishnya.listochek.BuildConfig.DEMO) return demoAccount()
         val option = GetSignInWithGoogleOption.Builder(activity.getString(R.string.default_web_client_id)).build()
         val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
         val credential = try {
@@ -48,6 +49,13 @@ internal class FirebaseAuthProvider(
         }
     }
 
+    private suspend fun demoAccount(): Account = suspendCancellableCoroutine { continuation ->
+        auth.signInAnonymously().addOnCompleteListener { result ->
+            if (result.isSuccessful) continuation.resume(requireNotNull(result.result.user).account())
+            else continuation.resumeWithException(result.exception ?: IllegalStateException())
+        }
+    }
+
     override fun signInError(failure: Exception) = when (failure) {
         is FirebaseNetworkException -> AuthError.Network
         is NoCredentialException -> AuthError.NoAccount
@@ -58,6 +66,7 @@ internal class FirebaseAuthProvider(
     override fun endSession() = auth.signOut()
 
     override suspend fun clearCredentials() {
+        if (com.vishnya.listochek.BuildConfig.DEMO) return
         credentials.clearCredentialState(ClearCredentialStateRequest())
     }
 }

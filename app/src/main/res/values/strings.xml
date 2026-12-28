@@ -344,4 +344,26 @@
     <string name="voice_split_details">Количество, единица и примечание останутся у первой части. Их можно изменить карандашиком.</string>
     <string name="voice_merge_previous">Объединить с предыдущим</string>
     <string name="voice_merge_next">Объединить со следующим</string>
+    <string name="family_leave">Выйти из семьи</string>
+    <string name="family_leave_message">Обмен остановится. Список останется на этом телефоне. Для повторного вступления понадобится приглашение.</string>
+    <string name="carry_unpurchased">Перенести некупленные позиции</string>
+    <string name="clear_sheet">Очистить весь список</string>
+    <string name="sync_conflict">Часть позиций изменилась или уже существует. Проверьте список.</string>
+    <string name="edit_deleted">Этот товар уже удалён. Изменения не сохранены.</string>
+    <string name="sync_done">Все изменения синхронизированы</string>
+    <string name="sync_busy">Обмен данными с семьёй…</string>
+    <string name="sync_offline">Нет интернета. Изменения сохранены на телефоне.</string>
+    <string name="sync_error">Не удалось синхронизировать. Изменения сохранены на телефоне.</string>
+    <string name="family_list_full">В семейном списке уже 200 товаров. Удалите ненужные позиции, чтобы добавить новые</string>
+    <string name="sync_full_item">В семейном списке уже 200 товаров. «%1$s» сохранён только на этом телефоне. Удалите этот товар, чтобы продолжить обмен. Чтобы добавить его снова, сначала освободите место в списке.</string>
+    <string name="sync_capacity">Список слишком большой. Проверьте количество товаров и длину примечаний. Изменения сохранены на телефоне.</string>
+    <string name="sync_invalid">Проверьте названия, количество и примечания. Изменения сохранены на телефоне.</string>
+    <string name="sync_isolated">Обмен остановлен. Проверьте аккаунт и членство в семье. Данные сохранены на телефоне.</string>
+    <string name="sync_first_pending">Для обмена с семьёй подтвердите передачу списка.</string>
+    <string name="sync_first_review">Подключить семейный список</string>
+    <string name="sync_first_warning">Приложение сохранит копию на телефоне и объединит текущий список с семейным. Участники семьи увидят товары, количество и примечания. Передать список?</string>
+    <string name="sync_import_review">Подключить к новой семье</string>
+    <string name="sync_import_warning">Этот список связан с прежней семьёй или аккаунтом. Все товары, количество и примечания из текущего списка станут доступны новой семье. Прежняя очередь и резервные копии останутся на телефоне. Подключить список?</string>
+    <string name="sync_import_confirm">Передать список</string>
+    <string name="sync_retry">Повторить</string>
 </resources>

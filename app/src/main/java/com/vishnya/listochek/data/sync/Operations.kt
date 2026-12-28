@@ -39,22 +39,41 @@ internal suspend fun SyncStore.capture(
     before: List<ShoppingItemEntity>,
     after: List<ShoppingItemEntity>,
 ) {
+    suspend fun enqueue(operation: Pending) {
+        insert(operation)
+        SyncLog.event("outbox", "op=${SyncLog.trace(operation.operationId)}")
+    }
     val old = before.associateBy { it.id }
     val current = after.associateBy { it.id }
-    for (id in old.keys - current.keys) insert(profile.pending(profile.operation("delete").put("id", id)))
+    if (before.size == after.size && before.map { it.id } != after.map { it.id } &&
+        after.all { old[it.id]?.copy(sortKey = it.sortKey) == it }) {
+        val ids = JSONArray(after.filterNot { it.isPurchased }.map { it.id })
+        enqueue(profile.pending(profile.operation("order").put("ids", ids)))
+        return
+    }
+    for (id in old.keys - current.keys) enqueue(profile.pending(profile.operation("delete").put("id", id)))
     for (row in after) {
         val previous = old[row.id]
         if (previous == row) continue
         val item = catalog.encode(row)
         if (previous == null) {
-            insert(profile.pending(profile.operation("add").put("items", JSONArray().put(item))))
+            enqueue(profile.pending(profile.operation("add").put("items", JSONArray().put(item))))
             continue
         }
         val prior = catalog.encode(previous)
         val changes = JSONObject()
         for (key in item.keys()) if (item.get(key) != prior.get(key)) changes.put(key, item.get(key))
         if (identity.any(changes::has)) for (key in identity) changes.put(key, item.get(key))
-        if (changes.length() > 0) insert(profile.pending(profile.operation("patch").put("id", row.id).put("fields", changes)))
+        val order = changes.remove("order")
+        if (changes.length() > 0) {
+            val id = if (changes.optBoolean("purchased")) row.currentPurchaseHistoryId else null
+            val patch = profile.operation("patch", id ?: UUID.randomUUID().toString())
+            enqueue(profile.pending(patch.put("id", row.id).put("fields", changes)))
+        }
+        if (order != null) {
+            val patch = profile.operation("patch").put("id", row.id)
+            enqueue(profile.pending(patch.put("fields", JSONObject().put("order", order))))
+        }
     }
 }
 

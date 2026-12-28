@@ -32,6 +32,17 @@ internal class Snapshot(context: Context, private val db: ShoppingListDatabase) 
 
     internal fun file(profile: Profile) = File(app.noBackupFilesDir, "before-" + profile.importId + ".json")
 
+    fun saveRecovery(profile: Profile, operationId: String) {
+        val target = AtomicFile(File(app.noBackupFilesDir, "recovery-$operationId.json"))
+        val data = header(profile).put("operationId", operationId)
+        val recoveryTables = tables + listOf("sync_profile", "sync_outbox")
+        for (table in recoveryTables) data.put(table, rows(table))
+        write(target, data)
+        val copy = read(target)
+        require(copy.toString() == data.toString())
+        verifyTables(copy, recoveryTables)
+    }
+
     // Снимок и данные импорта читаются в одной транзакции Room.
     suspend fun save(profile: Profile) {
         val target = AtomicFile(file(profile))
@@ -45,53 +56,68 @@ internal class Snapshot(context: Context, private val db: ShoppingListDatabase) 
                 }
                 data.put(name, prefs)
             }
-            for (table in tables) {
-                val rows = JSONArray()
-                sql.query("SELECT rowid, * FROM $table ORDER BY rowid").use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val values = JSONArray()
-                        for (i in 0 until cursor.columnCount) {
-                            values.put(when (cursor.getType(i)) {
-                                Cursor.FIELD_TYPE_NULL -> JSONObject.NULL
-                                Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
-                                Cursor.FIELD_TYPE_STRING -> cursor.getString(i)
-                                else -> error("Unsupported column")
-                            })
-                        }
-                        rows.put(values)
-                    }
-                }
-                data.put(table, rows)
-            }
-            val bytes = data.toString().toByteArray()
-            val stream = target.startWrite()
-            try {
-                stream.write(checksum(bytes))
-                stream.write(bytes)
-                stream.fd.sync()
-                target.finishWrite(stream)
-            } catch (failure: Throwable) {
-                target.failWrite(stream)
-                throw failure
-            }
+            for (table in tables) data.put(table, rows(table))
+            write(target, data)
         }
         verified(profile)
     }
 
+    private fun rows(table: String): JSONArray {
+        val rows = JSONArray()
+        sql.query("SELECT rowid, * FROM $table ORDER BY rowid").use { cursor ->
+            while (cursor.moveToNext()) {
+                val values = JSONArray()
+                for (i in 0 until cursor.columnCount) {
+                    values.put(when (cursor.getType(i)) {
+                        Cursor.FIELD_TYPE_NULL -> JSONObject.NULL
+                        Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
+                        Cursor.FIELD_TYPE_STRING -> cursor.getString(i)
+                        else -> error("Unsupported column")
+                    })
+                }
+                rows.put(values)
+            }
+        }
+        return rows
+    }
+
+    private fun write(target: AtomicFile, data: JSONObject) {
+        val bytes = data.toString().toByteArray()
+        val stream = target.startWrite()
+        try {
+            stream.write(checksum(bytes))
+            stream.write(bytes)
+            stream.fd.sync()
+            target.finishWrite(stream)
+        } catch (failure: Throwable) {
+            target.failWrite(stream)
+            throw failure
+        }
+    }
+
     private fun checksum(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
 
-    internal fun verified(profile: Profile): JSONObject {
-        val bytes = AtomicFile(file(profile)).readFully()
+    private fun read(target: AtomicFile): JSONObject {
+        val bytes = target.readFully()
         require(bytes.size > 32)
         val payload = bytes.copyOfRange(32, bytes.size)
         require(MessageDigest.isEqual(bytes.copyOfRange(0, 32), checksum(payload)))
-        val data = JSONObject(payload.decodeToString())
+        return JSONObject(payload.decodeToString())
+    }
+
+    internal fun verified(profile: Profile): JSONObject {
+        val data = read(AtomicFile(file(profile)))
         val expected = header(profile)
         for (key in expected.keys()) require(data.get(key) == expected.get(key))
         for (name in settings.keys) {
             val prefs = data.getJSONObject(name)
             for (key in prefs.keys()) require(prefs.get(key) is String || prefs.get(key) is Boolean)
         }
+        verifyTables(data, tables)
+        return data
+    }
+
+    private fun verifyTables(data: JSONObject, tables: List<String>) {
         SQLiteDatabase.create(null).use { temporary ->
             temporary.setForeignKeyConstraintsEnabled(true)
             val names = tables.joinToString { "'$it'" }
@@ -99,15 +125,14 @@ internal class Snapshot(context: Context, private val db: ShoppingListDatabase) 
                 "AND tbl_name IN ($names) ORDER BY type DESC").use { cursor ->
                 while (cursor.moveToNext()) temporary.execSQL(cursor.getString(0))
             }
-            load(data, temporary::execSQL)
+            load(data, tables, temporary::execSQL)
             temporary.rawQuery("PRAGMA integrity_check", null).use {
                 check(it.moveToFirst() && it.getString(0) == "ok")
             }
         }
-        return data
     }
 
-    private fun load(data: JSONObject, insert: (String, Array<Any?>) -> Unit) {
+    private fun load(data: JSONObject, tables: List<String>, insert: (String, Array<Any?>) -> Unit) {
         for (table in tables) {
             val rows = data.getJSONArray(table)
             val columns = sql.query("SELECT * FROM $table LIMIT 0").use { it.columnNames.joinToString() }
@@ -126,7 +151,7 @@ internal class Snapshot(context: Context, private val db: ShoppingListDatabase) 
             check(db.syncStore().profile() == null && db.syncStore().queue().isEmpty())
             val snapshot = verified(profile)
             for (table in tables.asReversed()) sql.execSQL("DELETE FROM $table")
-            load(snapshot, sql::execSQL)
+            load(snapshot, tables, sql::execSQL)
             snapshot
         }
         for ((name, store) in settings) {

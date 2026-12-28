@@ -159,6 +159,7 @@ class MainActivity : ComponentActivity() {
     internal fun ListochekContent(
         model: ShoppingListViewModel,
         provider: () -> AuthProvider = { authProvider },
+        families: () -> com.vishnya.listochek.family.FamilyRepository = { this.families },
     ) {
         val settings = remember { AppearanceSettings(applicationContext) }
         val voiceSettings = remember { VoiceSettings(applicationContext) }
@@ -190,7 +191,7 @@ class MainActivity : ComponentActivity() {
                 ShoppingListScreen(
                     model, settings, voiceSettings, voiceOptions, speech,
                     authProvider = provider,
-                    families = { families },
+                    families = families,
                     inbox = inbox,
                     onMicrophone = ::microphone, onInterruptVoice = ::interruptVoice, onAppSettings = ::openAppSettings,
                 )

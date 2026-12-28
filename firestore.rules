@@ -9,6 +9,12 @@ service cloud.firestore {
       return user.familyId == familyId && member.uid == uid &&
         member.membershipId == user.membershipId && family.status == 'active' && family.protocolVersion == 1;
     }
+    match /families/{familyId}/members/{uid} {
+      allow get: if request.auth != null && uid == request.auth.uid && active(familyId);
+    }
+    match /families/{familyId}/events/{eventId} {
+      allow get, list: if request.auth != null && active(familyId);
+    }
     match /families/{familyId}/items/{itemId} {
       allow get, list: if request.auth != null && active(familyId);
     }
