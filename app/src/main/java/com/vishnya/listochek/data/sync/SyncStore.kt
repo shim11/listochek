@@ -21,6 +21,9 @@ internal data class Profile(
     val ready: Boolean = false,
     @ColumnInfo(defaultValue = "0") val sequence: Long = 0,
     @PrimaryKey val slot: Int = 1,
+    @ColumnInfo(defaultValue = "-1") val catalogCursor: Long = -1,
+    @ColumnInfo(defaultValue = "0") val catalogSequence: Long = 0,
+    @ColumnInfo(defaultValue = "0") val catalogTarget: Long = 0,
 ) {
     val scope get() = Scope(uid, familyId, membershipId)
 }
@@ -46,8 +49,29 @@ internal data class Pending(
     val awaitingAck get() = lease != null || attempts > 0
 }
 
+@Entity(tableName = "catalog_redirects", primaryKeys = ["slot", "source"])
+internal data class CatalogRedirect(val source: String, val target: String, val slot: Int = 1)
+
+@Entity(tableName = "catalog_private")
+internal data class PrivateProduct(@PrimaryKey val id: String)
+
 @Dao
 internal interface SyncStore {
+    @Query("SELECT id FROM catalog_private")
+    suspend fun privateProducts(): List<String>
+
+    @Query("DELETE FROM catalog_private WHERE id = :id")
+    suspend fun share(id: String)
+
+    @Query("SELECT target FROM catalog_redirects WHERE slot = 1 AND source = :id")
+    suspend fun redirect(id: String): String?
+
+    @androidx.room.Upsert
+    suspend fun redirect(value: CatalogRedirect)
+
+    @Query("UPDATE catalog_redirects SET slot = :slot WHERE slot = 1")
+    suspend fun archiveRedirects(slot: Int)
+
     @Query("SELECT * FROM sync_profile WHERE slot = 1")
     suspend fun profile(): Profile?
 
@@ -87,11 +111,17 @@ internal interface SyncStore {
     @Query("SELECT * FROM sync_outbox WHERE slot = 1 ORDER BY rowid")
     suspend fun queue(): List<Pending>
 
+    @Query("SELECT payload FROM sync_outbox WHERE slot = 1 AND failure IS NULL AND payload LIKE '%\"previousNames\":%' ORDER BY rowid")
+    suspend fun pendingRenames(): List<String>
+
     @Query("SELECT * FROM sync_outbox WHERE slot = 1 ORDER BY rowid LIMIT 1")
     suspend fun head(): Pending?
 
     @Query("DELETE FROM sync_outbox WHERE slot = 1 AND operationId IN (:ids)")
     suspend fun cancelRejected(ids: List<String>): Int
+
+    @Query("DELETE FROM sync_outbox WHERE slot = 1 AND operationId = :id AND lease IS NULL")
+    suspend fun finishCatalog(id: String): Int
 
     @Query("DELETE FROM sync_outbox WHERE slot = 1 AND operationId = :id AND lease = :lease")
     suspend fun acknowledge(id: String, lease: String): Int

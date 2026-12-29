@@ -132,6 +132,7 @@ internal fun ShareInvitation(name: String, invite: Invitation, close: () -> Unit
     }
     val minutes = (remaining + 59_999) / 60_000
     val share = stringResource(R.string.invite_share)
+    val linkLabel = stringResource(R.string.invite_link)
     AlertDialog(
         onDismissRequest = close,
         title = { Text(name) },
@@ -152,7 +153,7 @@ internal fun ShareInvitation(name: String, invite: Invitation, close: () -> Unit
                     context.startActivity(Intent.createChooser(send, share))
                 }) { Text(share) }
                 TextButton(onClick = {
-                    val clip = ClipData.newPlainText(context.getString(R.string.invite_link), invite.link)
+                    val clip = ClipData.newPlainText(linkLabel, invite.link)
                     if (Build.VERSION.SDK_INT >= 24) {
                         clip.description.extras = PersistableBundle().apply {
                             putBoolean("android.content.extra.IS_SENSITIVE", true)

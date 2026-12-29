@@ -6,7 +6,7 @@
             <meta-data android:name="com.google.firebase.components:com.vishnya.listochek.DemoRegistrar"
                 android:value="com.google.firebase.components.ComponentRegistrar" />
         </service>
-        <activity android:name=".ui.MainActivity">
+        <activity android:name=".ui.MainActivity" android:exported="true">
             <intent-filter tools:node="removeAll" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

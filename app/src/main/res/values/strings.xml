@@ -109,6 +109,9 @@
     <string name="remove_alias">Удалить название</string>
     <string name="alias_duplicate">Название «%1$s» уже используется для этого товара.</string>
     <string name="alias_conflict">Название «%1$s» уже относится к другому товару.</string>
+    <string name="alias_shared_title">Общий синоним</string>
+    <string name="alias_shared_message">«%1$s» уже связано с товарами: %2$s. Добавить этот синоним и для «%3$s»? При вводе придётся выбрать товар.</string>
+    <string name="alias_shared_confirm">Связать</string>
     <string name="mark_purchased">Отметить купленным</string>
     <string name="return_to_list">Вернуть в список</string>
     <string name="item_name">Название</string>
@@ -123,6 +126,9 @@
     <string name="cancel">Отмена</string>
     <string name="delete_item">Удалить товар</string>
     <string name="delete_from_catalog">Удалить из каталога</string>
+    <string name="rename_user_category">Переименовать текущую категорию в «%1$s»</string>
+    <string name="reset_builtin_product">Вернуть исходное название и категорию</string>
+    <string name="family_catalog_delete_blocked">Удаление семейного товара временно недоступно. Сначала нужно подключить общие наборы, чтобы проверить, используется ли товар у других участников.</string>
     <string name="delete_catalog_title">Удалить «%1$s» из каталога?</string>
     <string name="delete_catalog_active">Товар находится в активном списке покупок и будет удалён также из него.</string>
     <string name="delete_catalog_purchased">Товар находится в разделе купленных и будет удалён также из него.</string>
@@ -349,6 +355,7 @@
     <string name="carry_unpurchased">Перенести некупленные позиции</string>
     <string name="clear_sheet">Очистить весь список</string>
     <string name="sync_conflict">Часть позиций изменилась или уже существует. Проверьте список.</string>
+    <string name="sync_rename_rejected">Название уже используется другим товаром. Сохранено прежнее название.</string>
     <string name="edit_deleted">Этот товар уже удалён. Изменения не сохранены.</string>
     <string name="sync_done">Все изменения синхронизированы</string>
     <string name="sync_busy">Обмен данными с семьёй…</string>
@@ -359,9 +366,9 @@
     <string name="sync_capacity">Список слишком большой. Проверьте количество товаров и длину примечаний. Изменения сохранены на телефоне.</string>
     <string name="sync_invalid">Проверьте названия, количество и примечания. Изменения сохранены на телефоне.</string>
     <string name="sync_isolated">Обмен остановлен. Проверьте аккаунт и членство в семье. Данные сохранены на телефоне.</string>
-    <string name="sync_first_pending">Для обмена с семьёй подтвердите передачу списка.</string>
+    <string name="sync_first_pending">Для обмена с семьёй подтвердите передачу списка и каталога.</string>
     <string name="sync_first_review">Подключить семейный список</string>
-    <string name="sync_first_warning">Приложение сохранит копию на телефоне и объединит текущий список с семейным. Участники семьи увидят товары, количество и примечания. Передать список?</string>
+    <string name="sync_first_warning">Приложение сохранит копию на телефоне и объединит список и каталог с семейными данными. Участники увидят товары, категории, синонимы, количество и примечания. Передать данные?</string>
     <string name="sync_import_review">Подключить к новой семье</string>
     <string name="sync_import_warning">Этот список связан с прежней семьёй или аккаунтом. Все товары, количество и примечания из текущего списка станут доступны новой семье. Прежняя очередь и резервные копии останутся на телефоне. Подключить список?</string>
     <string name="sync_import_confirm">Передать список</string>

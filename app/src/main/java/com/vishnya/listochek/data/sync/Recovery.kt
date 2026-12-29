@@ -36,6 +36,7 @@ private fun cancellationIds(head: Pending, queue: List<Pending>): List<String>? 
         val op = JSONObject(next.payload)
         if (op.getString("operationId") != next.operationId) return null
         when (op.getString("type")) {
+            "catalog" -> Unit
             "add" -> {
                 val id = next.addedId() ?: return null
                 if (id == target) return null

@@ -10,6 +10,7 @@
 google-services.json
 /.emulators/
 /functions/lib/
+functions/catalog/
 /functions/node_modules/
 *-debug.log
 .firebase/

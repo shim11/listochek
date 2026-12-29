@@ -3,11 +3,15 @@ package com.vishnya.listochek.data
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.android.gms.tasks.Task
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.functions.FirebaseFunctions
 import com.vishnya.listochek.BuildConfig
-import com.vishnya.listochek.data.local.ShoppingListDatabase
+import com.vishnya.listochek.data.local.*
+import com.vishnya.listochek.data.catalog.CatalogEdits
+import com.vishnya.listochek.data.catalog.CategoryChoice
+import com.vishnya.listochek.data.input.PurchaseMatcher
 import com.vishnya.listochek.data.sync.*
 import java.io.IOException
 import java.util.UUID
@@ -37,21 +41,34 @@ class FirebaseExchangeTest {
 
     private inner class Client(host: String) {
         val name = UUID.randomUUID().toString()
-        val app = FirebaseApp.initializeApp(context, FirebaseApp.getInstance().options, name)
+        // Firebase Auth caches the emulator binding by API key even after FirebaseApp.delete().
+        val options = FirebaseOptions.Builder(FirebaseApp.getInstance().options)
+            .setApiKey("AIza" + name.replace("-", "") + "000").build()
+        val app = FirebaseApp.initializeApp(context, options, name)
         val auth = FirebaseAuth.getInstance(app).apply { useEmulator(host, 9099) }
         val firestore = FirebaseFirestore.getInstance(app).apply { useEmulator(host, 8080) }
         val functions = FirebaseFunctions.getInstance(app, "me-west1").apply { useEmulator(host, 5001) }
         val provider = FirebaseSyncProvider(auth, functions, firestore)
-        val db = ShoppingListDatabase.open(context, "$name.db")
-        val repo = ShoppingListRepository(db)
+        var db = ShoppingListDatabase.open(context, "$name.db")
+        var repo = ShoppingListRepository(db)
         val messages = Channel<JSONObject>(Channel.UNLIMITED)
         var scope: Scope? = null
         var unsubscribe: (() -> Unit)? = null
         var loseReply = false
         var loseProof = false
+        var loseCatalog = false
         val conflicts = mutableListOf<SyncConflict>()
         var now = 1000L
-        val engine = SyncEngine(context, db, object : SyncProvider by provider {
+        private val transport = object : SyncProvider by provider {
+            override suspend fun catalog(profile: Profile, operation: JSONObject?): JSONObject? {
+                val reply = provider.catalog(profile, operation)
+                if (operation != null && loseCatalog) {
+                    loseCatalog = false
+                    throw IOException("catalog reply lost")
+                }
+                return reply
+            }
+
             override suspend fun recover(profile: Profile, operation: JSONObject, hash: String): JSONObject {
                 val reply = provider.recover(profile, operation, hash)
                 if (loseProof) {
@@ -69,8 +86,19 @@ class FirebaseExchangeTest {
                 }
                 return reply
             }
-        }, { scope?.takeIf { it.uid == auth.currentUser?.uid } }, clock = { now },
+        }
+        private fun newEngine() = SyncEngine(context, db, transport,
+            { scope?.takeIf { it.uid == auth.currentUser?.uid } }, clock = { now },
             conflict = { conflicts.add(it) })
+        var engine = newEngine()
+
+        suspend fun reopen() {
+            db.close()
+            db = ShoppingListDatabase.open(context, "$name.db")
+            repo = ShoppingListRepository(db)
+            engine = newEngine()
+            engine.connect(requireNotNull(scope))
+        }
 
         suspend fun family(action: String, vararg fields: Pair<String, Any>): JSONObject {
             val response = functions.getHttpsCallable("family").withTimeout(25, TimeUnit.SECONDS)
@@ -92,13 +120,20 @@ class FirebaseExchangeTest {
         }
 
         suspend fun send() {
-            while (db.syncStore().head() != null) assertEquals(Delivery.Sent, engine.deliver())
+            while (true) {
+                val current = db.syncStore().profile()!!
+                if (db.syncStore().head() == null && current.catalogCursor == current.catalogTarget) break
+                assertEquals(Delivery.Sent, engine.deliver())
+            }
         }
 
         suspend fun receive(revision: Long) {
             withTimeout(20000) {
                 while (db.syncStore().profile()!!.revision < revision) {
-                    assertTrue(engine.receive(requireNotNull(scope), messages.receive()))
+                    val snapshot = messages.receive()
+                    engine.observeCatalog(requireNotNull(scope), snapshot.optLong("catalogRevision"))
+                    send()
+                    assertTrue(engine.receive(requireNotNull(scope), snapshot))
                 }
             }
         }
@@ -114,6 +149,257 @@ class FirebaseExchangeTest {
             firestore.terminate().await()
             auth.signOut()
             app.delete()
+        }
+    }
+
+    @Test
+    fun familyCatalogMergesReferencesAndRetriesWithoutSendingPersonalData() = runBlocking {
+        assumeTrue(BuildConfig.DEMO)
+        check(FirebaseApp.getInstance().options.projectId == "demo-listochek")
+        val host = BuildConfig::class.java.getField("EMULATOR_HOST").get(null) as String
+        val a = Client(host)
+        val b = Client(host)
+        try {
+            withTimeout(120000) {
+                a.auth.signInAnonymously().await()
+                b.auth.signInAnonymously().await()
+                val family = a.family("create", "epoch" to "").getJSONObject("family")
+                val first = (a.repo.addItem("Картофель молодой") as ItemWriteResult.Saved).item
+                val duplicate = (b.repo.addItem("картофель   МОЛОДОЙ") as ItemWriteResult.Saved).item
+                val localId = duplicate.productId!!
+                val canonical = first.productId!!
+                a.repo.editItem(first.id, first.displayName, "", "", "",
+                    CatalogEdits(CategoryChoice.New("Ферма"), listOf("Ранний урожай")))
+                b.repo.editItem(duplicate.id, duplicate.displayName, "", "", "",
+                    CatalogEdits(CategoryChoice.New("ФЕРМА"), listOf("Ранний картофель")))
+                b.repo.setPurchased(duplicate.id, true)
+                val history = b.repo.history.find(b.rows().single().currentPurchaseHistoryId!!)!!
+                val sets = b.db.productSetDao()
+                sets.save(ProductSet("set", "Обед", "обед", 1, 1))
+                sets.insertItems(listOf(ProductSetItem("i", "set", localId, "Картофель", null, null, null, 0)))
+                b.db.voiceCorrectionDao().save(VoiceCorrection("ru", "картофл", "картофл", localId, 1, "r"))
+                b.repo.addItem("Молодая картошка")
+                a.connect(family)
+                val ticket = a.family("invite", "membershipId" to a.scope!!.membershipId,
+                    "revision" to family.getLong("revision")).getJSONObject("invitation").getString("token")
+                val preview = b.family("preview", "token" to ticket).getJSONObject("preview")
+                b.connect(b.family("accept", "token" to ticket, "epoch" to "",
+                    "name" to preview.getString("name"), "inviter" to preview.getString("inviter"),
+                    "memberCount" to preview.getInt("memberCount")).getJSONObject("family"))
+                a.receive(b.revision())
+                assertEquals(2, b.db.userCatalogDao().products().size)
+                assertEquals(1, b.db.userCatalogDao().categories().size)
+                assertEquals(a.repo.catalog().categoryId(canonical), b.repo.catalog().categoryId(canonical))
+                assertEquals(canonical, sets.all().single().ingredients.single().productId)
+                assertEquals(canonical, b.db.voiceCorrectionDao().get("ru", "картофл")!!.productId)
+                assertNull(a.db.voiceCorrectionDao().get("ru", "картофл"))
+                assertEquals(history.copy(productId = canonical, groupKey = "product:$canonical",
+                    categoryId = a.repo.catalog().categoryId(canonical)), b.repo.history.find(history.id))
+                assertEquals(1L, b.repo.catalog().preference(canonical).additions)
+                assertEquals(1L, a.repo.catalog().preference(canonical).additions)
+                assertEquals(0L, a.repo.catalog().preference(b.repo.catalog().resolve("Молодая картошка")!!).additions)
+                assertEquals(canonical, a.repo.catalog().resolve("Ранний картофель"))
+                assertTrue(a.repo.catalogDeletion(canonical)!!.family)
+                assertFalse(a.repo.deleteCatalogProduct(canonical))
+                val before = b.db.syncStore().profile()!!
+                val merged = b.rows().single { it.productId == canonical }
+                b.repo.editItem(merged.id, merged.displayName, "", "", "",
+                    CatalogEdits(addedAliases = listOf("Для супа"), removedAliases = setOf("ранний урожай")))
+                b.loseCatalog = true
+                assertEquals(Delivery.Waiting, b.engine.deliver())
+                assertEquals(before.catalogSequence, b.db.syncStore().profile()!!.catalogSequence)
+                b.now += 1000
+                b.send()
+                assertEquals(before.catalogSequence + 1, b.db.syncStore().profile()!!.catalogSequence)
+                val target = b.db.syncStore().profile()!!.catalogCursor
+                a.engine.observeCatalog(a.scope!!, target)
+                a.send()
+                assertEquals(canonical, a.repo.catalog().resolve("Для супа"))
+                assertNull(a.repo.catalog().resolve("Ранний урожай"))
+                assertEquals(canonical, a.repo.catalog().resolve("Ранний картофель"))
+                assertEquals(b.db.syncStore().profile(), b.engine.connect(b.scope!!))
+                assertTrue(b.db.syncStore().queue().isEmpty())
+
+                // A protocol-2 writer sends only a list row after both clients initialized the catalog.
+                a.repo.editItem(first.id, "Картофель из деревни", "", "", "")
+                assertEquals(canonical, a.repo.catalog().resolve(first.displayName))
+                assertTrue(a.repo.catalog().aliases(canonical).any { it.name == first.displayName && it.userDefined })
+                val rename = a.db.syncStore().head()!!
+                assertTrue(rename.isCatalog)
+                assertFalse(rename.payload.contains("\"kind\":\"alias\""))
+                a.loseCatalog = true
+                assertEquals(Delivery.Waiting, a.engine.deliver())
+                a.now += 1000
+                a.send()
+                b.engine.observeCatalog(b.scope!!, a.db.syncStore().profile()!!.catalogCursor)
+                b.send()
+                for (client in listOf(a, b)) {
+                    val catalog = client.repo.catalog()
+                    assertEquals(canonical, catalog.exactUser("Картофель из деревни"))
+                    assertEquals("Картофель из деревни", client.rows().single { it.productId == canonical }.displayName)
+                    assertEquals(canonical, catalog.resolve(first.displayName))
+                    assertEquals(canonical, catalog.resolve("Для супа"))
+                    assertEquals(canonical, catalog.resolve("Ранний картофель"))
+                    assertEquals(1, client.db.userCatalogDao().aliases().count {
+                        it.productId == canonical && it.nameKey == itemNameKey(first.displayName)
+                    })
+                    assertEquals(2, client.db.userCatalogDao().products().size)
+                }
+                assertEquals(canonical, sets.all().single().ingredients.single().productId)
+                assertEquals(canonical, b.repo.history.find(history.id)!!.productId)
+                assertEquals(canonical, b.db.voiceCorrectionDao().get("ru", "картофл")!!.productId)
+                assertEquals(1L, b.repo.catalog().preference(canonical).additions)
+                val cottage = (a.repo.addItem("Тестовый творог") as ItemWriteResult.Saved).item
+                a.repo.editItem(cottage.id, cottage.displayName, "", "", "",
+                    CatalogEdits(addedAliases = listOf("Творожок тестовый")))
+                a.send()
+                b.receive(a.revision())
+                val other = (b.repo.addItem("Творог контрольный") as ItemWriteResult.Saved).item
+                b.send()
+                a.repo.editItem(cottage.id, "Творог контрольный", "", "", "")
+                a.send()
+                b.receive(a.revision())
+                for (client in listOf(a, b)) {
+                    val catalog = client.repo.catalog()
+                    assertEquals(cottage.productId, catalog.exactUser(cottage.displayName))
+                    assertEquals(cottage.displayName, catalog.inputLabel(cottage.productId!!))
+                    assertEquals(other.productId, catalog.exactUser("Творог контрольный"))
+                    assertEquals(listOf("Творожок тестовый"), catalog.aliases(cottage.productId).map { it.name })
+                }
+
+                val builtin = (a.repo.addItem("Молоко") as ItemWriteResult.Saved).item
+                val builtinId = builtin.productId!!
+                a.repo.editItem(builtin.id, "Молоко для кофе", "", "", "")
+                a.send()
+                a.repo.editItem(builtin.id, "Молоко для чая", "", "", "")
+                a.send()
+                b.receive(a.revision())
+                assertEquals(builtinId, b.repo.catalog().resolve("Молоко для кофе"))
+                assertEquals("Молоко для чая", b.repo.catalog().inputLabel(builtinId))
+                assertEquals("Молоко для чая", b.rows().single { it.productId == builtinId }.displayName)
+                a.repo.editItem(builtin.id, "Молоко", "", "", "", CatalogEdits(resetBuiltin = true))
+                a.send()
+                b.receive(a.revision())
+                for (client in listOf(a, b)) {
+                    val catalog = client.repo.catalog()
+                    assertNull(catalog.preference(builtinId).preferredName)
+                    assertNull(catalog.preference(builtinId).categoryId)
+                    assertEquals(builtinId, catalog.resolve("Молоко для кофе"))
+                    assertNull(catalog.resolve("Молоко для чая"))
+                    assertEquals(catalog.builtinLabel(builtinId), client.rows().single { it.productId == builtinId }.displayName)
+                }
+
+                val legacy = b.db.syncStore().profile()!!
+                val original = a.repo.catalog().preference(canonical)
+                assertEquals("Картофель из деревни", original.preferredName)
+                assertNotNull(original.categoryId)
+                val newId = "user:" + UUID.randomUUID()
+                val row = b.repo.catalog().encode(merged)
+                    .put("id", UUID.randomUUID().toString()).put("productId", newId)
+                    .put("name", "Тыква с фермы").put("key", "name:тыква с фермы")
+                    .put("categoryId", "other").put("categoryName", "Другое").put("purchased", false)
+                val reply = b.provider.exchange(legacy, legacy.operation("add")
+                    .put("items", org.json.JSONArray().put(row)))
+                assertEquals(legacy.catalogCursor, reply.getLong("catalogRevision"))
+                a.receive(reply.getLong("revision"))
+                assertEquals(newId, a.rows().single { it.displayName == "Тыква с фермы" }.productId)
+                assertEquals(newId, a.repo.catalog().exactUser("Тыква с фермы"))
+                assertEquals(original, a.repo.catalog().preference(canonical))
+                assertEquals("other", a.repo.catalog().categoryId(newId))
+                a.send()
+                b.engine.observeCatalog(b.scope!!, a.db.syncStore().profile()!!.catalogCursor)
+                b.send()
+                assertEquals(newId, b.repo.catalog().exactUser("Тыква с фермы"))
+                assertEquals(original.categoryId, b.repo.catalog().preference(canonical).categoryId)
+                assertEquals(original.preferredName, b.repo.catalog().preference(canonical).preferredName)
+                assertEquals(canonical, b.repo.catalog().resolve("Для супа"))
+                assertTrue(a.db.syncStore().queue().isEmpty())
+
+            }
+        } finally {
+            a.close()
+            b.close()
+        }
+    }
+
+    @Test
+    fun conflictingOfflineRenameRestoresBothRowsAfterRestartAndLostReply() = runBlocking {
+        assumeTrue(BuildConfig.DEMO)
+        check(FirebaseApp.getInstance().options.projectId == "demo-listochek")
+        val host = BuildConfig::class.java.getField("EMULATOR_HOST").get(null) as String
+        val main = Client(host)
+        val offline = Client(host)
+        try {
+            withTimeout(120000) {
+                main.auth.signInAnonymously().await()
+                offline.auth.signInAnonymously().await()
+                val family = main.family("create", "epoch" to "").getJSONObject("family")
+                val original = "Творог домашний"
+                val occupied = "Творог особый"
+                val aliases = listOf("Творог фермерский", "Творожок фермерский", "Творог деревенский", "Творог свежий")
+                val first = (main.repo.addItem(original) as ItemWriteResult.Saved).item
+                main.repo.editItem(first.id, original, "2", "шт.", "на завтрак", CatalogEdits(addedAliases = aliases))
+                main.connect(family)
+                val ticket = main.family("invite", "membershipId" to main.scope!!.membershipId,
+                    "revision" to family.getLong("revision")).getJSONObject("invitation").getString("token")
+                val preview = offline.family("preview", "token" to ticket).getJSONObject("preview")
+                offline.connect(offline.family("accept", "token" to ticket, "epoch" to "",
+                    "name" to preview.getString("name"), "inviter" to preview.getString("inviter"),
+                    "memberCount" to preview.getInt("memberCount")).getJSONObject("family"))
+                main.receive(offline.revision())
+                val before = offline.rows().single()
+                offline.repo.editItem(first.id, occupied, "2", "шт.", "на завтрак")
+                offline.reopen()
+                assertEquals(occupied, offline.rows().single().displayName)
+                assertEquals(first.productId, offline.repo.catalog().resolve(original))
+                val other = (main.repo.addItem(occupied) as ItemWriteResult.Saved).item
+                main.repo.editItem(first.id, original, "3", "шт.", "свежий")
+                main.send()
+                offline.loseCatalog = true
+                assertEquals(Delivery.Waiting, offline.engine.deliver())
+                offline.now += 1000
+                assertEquals(Delivery.Sent, offline.engine.deliver())
+                assertTrue(offline.conflicts.isEmpty())
+                offline.reopen()
+                assertEquals(Delivery.Sent, offline.engine.deliver())
+                assertEquals(original, offline.rows().single().displayName)
+                val fields = JSONObject(offline.db.syncStore().head()!!.payload).getJSONObject("fields")
+                assertEquals(original, fields.getString("name"))
+                assertFalse(fields.has("quantity"))
+                assertFalse(fields.has("note"))
+                offline.send()
+                main.receive(offline.revision())
+                for (client in listOf(main, offline)) {
+                    val rows = client.rows().associateBy { it.id }
+                    assertEquals(setOf(first.id, other.id), rows.keys)
+                    val restored = rows.getValue(first.id)
+                    assertEquals(before.productId, restored.productId)
+                    assertEquals(before.sortKey, restored.sortKey)
+                    assertEquals(original, restored.displayName)
+                    assertEquals(itemNameKey(original), restored.nameKey)
+                    assertEquals("3", restored.quantity)
+                    assertEquals("свежий", restored.note)
+                    assertEquals(occupied, rows.getValue(other.id).displayName)
+                    val catalog = client.repo.catalog()
+                    assertEquals(aliases.toSet(), catalog.aliases(first.productId).map { it.name }.toSet())
+                    assertEquals(other.productId, catalog.resolve(occupied))
+                    for (voice in listOf(null, "ru-RU")) {
+                        val match = PurchaseMatcher(catalog, "ru-RU", voice).analyze(aliases.first()).single()
+                        assertEquals(first.productId, match.productId)
+                        assertEquals(original, match.name)
+                    }
+                    assertEquals(listOf(original), catalog.suggest(aliases.first(), emptyList(), 0)
+                        .filter { it.productId == first.productId }.map { it.label })
+                    client.reopen()
+                    assertEquals(Delivery.Idle, client.engine.deliver())
+                    assertTrue(client.db.syncStore().queue().isEmpty())
+                }
+                assertEquals(listOf(SyncConflict.RenameRejected), offline.conflicts)
+                assertTrue(main.conflicts.isEmpty())
+            }
+        } finally {
+            main.close()
+            offline.close()
         }
     }
 
@@ -150,6 +436,9 @@ class FirebaseExchangeTest {
                 val extra = (a.repo.addItem("Лишний товар") as ItemWriteResult.Saved).item
                 b.repo.addItem("Хлеб")
                 val store = a.db.syncStore()
+                // The new product is committed before its list add can be rejected.
+                assertEquals(Delivery.Sent, a.engine.deliver())
+                assertEquals(Delivery.Sent, a.engine.deliver())
                 val before = store.profile()!!
                 b.send()
                 assertEquals(Delivery.Blocked, a.engine.deliver())
@@ -399,7 +688,7 @@ class FirebaseExchangeTest {
                     "target" to b.scope!!.membershipId)
                 assertEquals(Delivery.Blocked, b.engine.deliver())
                 assertEquals("PERMISSION_DENIED", b.db.syncStore().head()!!.failure)
-                assertEquals(1, b.db.syncStore().queue().size)
+                assertEquals(listOf("catalog", "add"), b.db.syncStore().queue().map { JSONObject(it.payload).getString("type") })
                 val old = b.scope!!
                 val current = a.family("get").getJSONObject("family")
                 val invite = a.family("invite", "membershipId" to a.scope!!.membershipId,
@@ -421,7 +710,7 @@ class FirebaseExchangeTest {
                 val previous = b.db.syncStore().profile()!!
                 b.engine.connect(b.scope!!, previous)
                 b.send()
-                assertEquals(old, b.db.syncStore().archivedQueue(2).single().scope)
+                assertEquals(listOf(old, old), b.db.syncStore().archivedQueue(2).map { it.scope })
                 val leaving = (b.repo.addItem("Перед выходом") as ItemWriteResult.Saved).item
                 b.family("leave", "membershipId" to b.scope!!.membershipId, "revision" to rejoined.getLong("revision"))
                 assertEquals(Delivery.Blocked, b.engine.deliver())

@@ -32,15 +32,51 @@ internal class Snapshot(context: Context, private val db: ShoppingListDatabase) 
 
     internal fun file(profile: Profile) = File(app.noBackupFilesDir, "before-" + profile.importId + ".json")
 
+    private val recoveryTables = tables + listOf("sync_profile", "sync_outbox", "catalog_redirects", "catalog_private")
+
     fun saveRecovery(profile: Profile, operationId: String) {
         val target = AtomicFile(File(app.noBackupFilesDir, "recovery-$operationId.json"))
         val data = header(profile).put("operationId", operationId)
-        val recoveryTables = tables + listOf("sync_profile", "sync_outbox")
         for (table in recoveryTables) data.put(table, rows(table))
         write(target, data)
         val copy = read(target)
         require(copy.toString() == data.toString())
         verifyTables(copy, recoveryTables)
+    }
+
+    // Restore the pre-family shared layer only. Personal usage, templates and history remain live.
+    fun detachCatalog(profile: Profile) {
+        val operationId = "catalog-" + profile.importId
+        val local = read(AtomicFile(File(app.noBackupFilesDir, "recovery-$operationId.json")))
+        val expected = header(profile).put("operationId", operationId)
+        for (key in expected.keys()) require(local.get(key) == expected.get(key))
+        verifyTables(local, recoveryTables)
+        saveRecovery(profile, "archive-" + profile.importId)
+        sql.execSQL("DELETE FROM user_aliases")
+        sql.execSQL("DELETE FROM user_categories")
+        sql.execSQL("UPDATE product_preferences SET preferredName=NULL, categoryId=NULL")
+        sql.execSQL("INSERT OR IGNORE INTO catalog_private SELECT id FROM user_products")
+        val shared = listOf("user_products", "user_categories", "user_aliases", "product_preferences")
+        load(local, shared) { statement, values ->
+            val table = statement.substringAfter("INSERT INTO ").substringBefore("(")
+            val insert = statement.replace("rowid, ", "").replaceFirst("?, ", "")
+            val data = values.copyOfRange(1, values.size)
+            if (table == "product_preferences") {
+                sql.execSQL(insert.replaceFirst("INSERT INTO", "INSERT OR IGNORE INTO"), data)
+                sql.execSQL("UPDATE product_preferences SET preferredName=?, categoryId=? WHERE productId=?",
+                    arrayOf(data[1], data[2], data[0]))
+            } else {
+                sql.execSQL(insert.replaceFirst("INSERT INTO", "INSERT OR REPLACE INTO"), data)
+                if (table == "user_products") sql.execSQL("DELETE FROM catalog_private WHERE id=?", arrayOf(data[0]))
+            }
+        }
+        val privateIds = local.getJSONArray("catalog_private")
+        for (index in 0 until privateIds.length()) {
+            val privateId = privateIds.getJSONArray(index)
+            sql.execSQL("INSERT OR IGNORE INTO catalog_private(id) VALUES (?)", arrayOf(privateId.getString(1)))
+        }
+        sql.execSQL("UPDATE shopping_items SET categoryId='other' WHERE categoryId LIKE 'user:%' " +
+            "AND categoryId NOT IN (SELECT id FROM user_categories)")
     }
 
     // Снимок и данные импорта читаются в одной транзакции Room.

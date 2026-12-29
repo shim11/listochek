@@ -17,6 +17,7 @@ import com.vishnya.listochek.data.sync.addedId
 import com.vishnya.listochek.data.sync.operation
 import com.vishnya.listochek.data.sync.pending
 import org.json.JSONArray
+import org.json.JSONObject
 import com.vishnya.listochek.data.catalog.AliasProblem
 import com.vishnya.listochek.data.catalog.AliasValidation
 import com.vishnya.listochek.data.catalog.CatalogEdits
@@ -32,6 +33,11 @@ import com.vishnya.listochek.data.input.mergePurchases
 import com.vishnya.listochek.data.input.productPercentage
 import com.vishnya.listochek.data.input.purchaseNameKey
 import com.vishnya.listochek.data.local.UserAlias
+import com.vishnya.listochek.data.sync.CatalogChanges
+import com.vishnya.listochek.data.sync.withPendingRenames
+import com.vishnya.listochek.data.sync.currentName
+import com.vishnya.listochek.data.sync.refreshListNames
+import com.vishnya.listochek.data.sync.isCatalog
 import com.vishnya.listochek.data.local.UserCategory
 import com.vishnya.listochek.data.local.UserProduct
 import com.vishnya.listochek.data.local.PurchaseHistoryEntity
@@ -50,7 +56,7 @@ import kotlinx.coroutines.sync.withLock
 internal class FamilyListFull : Exception()
 
 internal sealed interface ItemWriteResult {
-    data class Saved(val item: ShoppingItem) : ItemWriteResult
+    data class Saved(val item: ShoppingItem, val renameRejected: Boolean = false) : ItemWriteResult
     data class Duplicate(val item: ShoppingItem) : ItemWriteResult
     data class Repeated(val item: ShoppingItem, val wasPurchased: Boolean) : ItemWriteResult
     data class InvalidAlias(val name: String, val problem: AliasProblem) : ItemWriteResult
@@ -72,6 +78,7 @@ internal data class CatalogDeletion(
     val hasActive: Boolean,
     val hasPurchased: Boolean,
     val affectedSets: List<String> = emptyList(),
+    val family: Boolean = false,
 )
 
 internal data class SheetSelection(
@@ -114,15 +121,15 @@ internal class ShoppingListRepository(
         }
         initialize()
         return try {
-            database.withTransaction {
+            changeItems {
                 val templates = sets.all()
                 val previous = templates.find { it.set.id == draft.id }
-                if (draft.id != null && previous == null) return@withTransaction ProductSetSaveResult.Invalid
+                if (draft.id != null && previous == null) return@changeItems ProductSetSaveResult.Invalid
                 val occupied = templates.filter { it.set.id != draft.id }.flatMap {
                     listOf(it.set.nameKey) + it.aliases.map(ProductSetAlias::nameKey)
                 }.toMutableSet()
                 labels.firstOrNull { !occupied.add(itemNameKey(it)) }?.let {
-                    return@withTransaction ProductSetSaveResult.NameConflict(it)
+                    return@changeItems ProductSetSaveResult.NameConflict(it)
                 }
                 val catalog = catalog()
                 val id = draft.id ?: UUID.randomUUID().toString()
@@ -213,15 +220,47 @@ internal class ShoppingListRepository(
     fun observeCatalog(): Flow<CatalogSnapshot> = flow {
         initialize()
         val updates = database.invalidationTracker.createFlow(
-            "user_products", "user_categories", "user_aliases", "product_preferences",
+            "user_products", "user_categories", "user_aliases", "product_preferences", "sync_outbox",
         )
         emitAll(updates.map { database.withTransaction { catalog() } })
     }.flowOn(Dispatchers.IO)
 
-    internal suspend fun catalog() = CatalogSnapshot(
-        database.builtinCatalog.value, settings, catalogDao.products(), catalogDao.categories(),
-        catalogDao.aliases(), catalogDao.preferences(),
-    )
+    internal suspend fun catalog(): CatalogSnapshot {
+        val store = database.syncStore()
+        val family = store.profile() != null
+        val aliases = catalogDao.aliases()
+        return CatalogSnapshot(
+            database.builtinCatalog.value, settings, catalogDao.products(), catalogDao.categories(),
+            if (family) store.withPendingRenames(aliases) else aliases, catalogDao.preferences(), family,
+        )
+    }
+
+    // Called inside a Room transaction. A catalog replay or an upgrade must
+    // never generate a new list operation or change a purchase snapshot.
+    internal suspend fun repairFamilyNames(recoverQueue: Boolean = false, snapshot: CatalogSnapshot? = null) {
+        val catalog = snapshot ?: catalog()
+        reconcileNames(catalog, dao.itemsToClear(false))
+        if (!recoverQueue) return
+        val store = database.syncStore()
+        val queue = store.queue()
+        // A later offline edit may already be visible in Room. Its result
+        // belongs to a later list patch, after the corresponding catalog page.
+        if (queue.any { it.isCatalog }) return
+        for (pending in queue) {
+            if (pending.awaitingAck || pending.failure != null) continue
+            val operation = JSONObject(pending.payload)
+            catalog.refreshListNames(operation)
+            val payload = operation.toString()
+            if (payload != pending.payload) store.update(pending.copy(payload = payload))
+        }
+    }
+
+    private suspend fun reconcileNames(catalog: CatalogSnapshot, rows: List<ShoppingItemEntity>) =
+        rows.map { row ->
+            val current = catalog.currentName(row)
+            if (current != row) dao.update(current)
+            current
+        }
 
     private suspend fun <T> changeItems(block: suspend () -> T): T {
         val started = com.vishnya.listochek.data.sync.SyncLog.now()
@@ -230,11 +269,15 @@ internal class ShoppingListRepository(
             val profile = store.profile() ?: return@withTransaction block()
             check(database.syncScope() == profile.scope)
             val before = dao.itemsToClear(false)
+            val shared = if (profile.catalogCursor >= 0) CatalogChanges.read(catalogDao) else null
             val value = block()
             check(database.syncScope() == profile.scope)
             val after = dao.itemsToClear(false)
             if (after.size > 200 && after.size > before.size) throw FamilyListFull()
-            store.capture(profile, catalog(), before, after)
+            if (shared != null) CatalogChanges.read(catalogDao).enqueue(store, profile, shared)
+            val catalog = catalog()
+            val current = if (shared != null) reconcileNames(catalog, after) else after
+            store.capture(profile, catalog, before, current)
             value
         }
         if (coordinator != null) com.vishnya.listochek.data.sync.SyncLog.event("local_commit", start = started)
@@ -243,12 +286,21 @@ internal class ShoppingListRepository(
 
     internal suspend fun initialize() = initialization.withLock {
         if (initialized) return@withLock
+        val profile = database.syncStore().profile()
+        if (profile != null && profile.catalogCursor >= 0) {
+            database.withTransaction {
+                if (database.syncStore().profile()?.catalogCursor?.let { it >= 0 } == true) {
+                    repairFamilyNames(recoverQueue = true)
+                }
+            }
+            initialized = true
+            return@withLock
+        }
         // Наблюдение за готовым списком не требует авторизации для записи.
         if (dao.unlinkedItems().isEmpty()) {
             initialized = true
             return@withLock
         }
-        val profile = database.syncStore().profile()
         if (profile != null && database.syncScope() != profile.scope) return@withLock
         changeItems {
             val unlinked = dao.unlinkedItems()
@@ -429,6 +481,7 @@ internal class ShoppingListRepository(
                     val snapshot = addition.history
                     val sourceSet = addition.sourceSet
                     val label = when {
+                        catalog.family && selected != null -> catalog.inputLabel(selected, addition.name)!!
                         keepSuggestionLabel -> catalog.preferredUserName(selected) ?: addition.name
                         addition.explicitName -> addition.name
                         addition.voiceLabel != null -> addition.voiceLabel
@@ -630,7 +683,7 @@ internal class ShoppingListRepository(
 
         var catalogConflicts = 0
         val preferences = catalogDao.preferences().associateBy { it.productId }.toMutableMap()
-        val aliases = catalogDao.aliases().associateBy { it.nameKey }
+        val aliases = catalogDao.aliases().associateBy { it.nameKey to it.productId }
         for (change in saved.changes.asReversed()) {
             val id = requireNotNull(change.after.productId)
             val previous = change.beforePreference
@@ -639,7 +692,7 @@ internal class ShoppingListRepository(
             val catalogChanged = previous != change.afterPreference || created != null || change.aliases.isNotEmpty()
             if (!catalogChanged) continue
             val unchanged = change in eligible && current == change.afterPreference &&
-                change.aliases.all { aliases[it.nameKey] == it } &&
+                change.aliases.all { aliases[it.nameKey to it.productId] == it } &&
                 (created == null || catalogDao.findProduct(id) == created &&
                     dao.itemsForProduct(id).isEmpty() && sets.usingProduct(id).isEmpty() &&
                     !corrections.hasForProduct(id) && aliases.values.none { it.productId == id && it !in change.aliases })
@@ -657,7 +710,7 @@ internal class ShoppingListRepository(
                     preferences[id] = previous
                 }
             }
-            if (created != null) {
+            if (created != null && database.syncStore().profile() == null) {
                 corrections.deleteForProduct(id)
                 catalogDao.deleteProduct(id)
             }
@@ -689,18 +742,22 @@ internal class ShoppingListRepository(
         note: String,
         edits: CatalogEdits = CatalogEdits(),
     ): ItemWriteResult {
-        val name = cleanItemName(displayName)
-        require(name.isNotEmpty())
-        val key = itemNameKey(name)
+        val requested = cleanItemName(displayName)
+        require(requested.isNotEmpty())
         initialize()
         return changeItems {
             val current = dao.findById(id) ?: return@changeItems ItemWriteResult.Missing
             val catalog = catalog()
+            val owner = catalog.resolve(requested)
+            val rejected = catalog.family && !edits.resetBuiltin && current.productId != null &&
+                owner != null && owner != current.productId && itemNameKey(requested) != current.nameKey
+            val name = if (rejected) current.displayName else requested
+            val key = itemNameKey(name)
             val sameName = key == current.nameKey
-            val existingId = if (sameName) current.productId else catalog.resolve(name)
+            val existingId = if (sameName || edits.resetBuiltin) current.productId else owner
             // Если к товару привязано голосовое исправление, сохраняем его владельца при смене имени.
             val rename = !sameName && existingId == null && current.productId?.let {
-                catalog.isUserProduct(it) && corrections.hasForProduct(it)
+                (catalog.family && catalog.containsProduct(it)) || (catalog.isUserProduct(it) && corrections.hasForProduct(it))
             } == true
             val resolvedId = if (rename) current.productId else existingId
             val sameProduct = resolvedId != null && resolvedId == current.productId
@@ -710,15 +767,22 @@ internal class ShoppingListRepository(
                     return@changeItems ItemWriteResult.Duplicate(it.toItem())
                 }
             }
-            val promotion = if (sameProduct && !sameName) catalog.aliasPromotion(resolvedId, name) else null
+            val promotion = if (sameProduct && !sameName && !edits.resetBuiltin) {
+                catalog.aliasPromotion(resolvedId, name)
+            } else null
             val removedAliases = if (promotion == null) edits.removedAliases
+                else if (catalog.family) edits.removedAliases - promotion.promotedKey - promotion.previousKey
                 else edits.removedAliases + promotion.promotedKey - promotion.previousKey
             val stagedKeys = mutableSetOf<String>()
             val aliases = mutableListOf<String>()
             for (rawAlias in edits.addedAliases + listOfNotNull(promotion?.previousName)) {
                 val alias = cleanItemName(rawAlias)
                 if (alias.isEmpty()) continue
-                when (val validation = catalog.validateAlias(alias, name, resolvedId, removedAliases, stagedKeys, promotion)) {
+                val validation = catalog.validateAlias(
+                    alias, name, resolvedId, removedAliases, stagedKeys, promotion,
+                    confirmedShared = itemNameKey(alias) in edits.confirmedSharedAliases,
+                )
+                when (validation) {
                     AliasValidation.Existing -> Unit
                     AliasValidation.New -> {
                         aliases.add(alias)
@@ -728,6 +792,7 @@ internal class ShoppingListRepository(
                 }
             }
             val productId = resolvedId ?: newProduct(name)
+            if (edits.resetBuiltin) require(catalog.isBuiltin(productId))
             val categoryId = when (val choice = edits.category) {
                 is CategoryChoice.Existing -> requireNotNull(catalog.category(choice.id)).id
                 is CategoryChoice.New -> {
@@ -735,11 +800,18 @@ internal class ShoppingListRepository(
                     require(label.isNotEmpty())
                     catalog.categoryWithName(label)?.id ?: newCategory(label)
                 }
-                null -> if (sameProduct) current.categoryId else catalog.categoryId(productId)
+                null -> if (edits.resetBuiltin) requireNotNull(catalog.builtinCategory(productId))
+                    else if (sameProduct) current.categoryId else catalog.categoryId(productId)
             }
             for (aliasKey in removedAliases) catalogDao.deleteAlias(productId, aliasKey)
-            if (rename || promotion != null) catalogDao.renameProduct(productId, name)
-            if (promotion != null && catalog.aliases(productId).none {
+            if (edits.renameCategory != null) {
+                val label = cleanItemName(edits.renameCategory)
+                require(catalog.isUserCategory(categoryId) && label.isNotEmpty())
+                require(catalog.categoryWithName(label)?.id.let { it == null || it == categoryId })
+                catalogDao.renameCategory(UserCategory(categoryId, label, itemNameKey(label)))
+            }
+            if (catalog.isUserProduct(productId) && (rename || promotion != null)) catalogDao.renameProduct(productId, name)
+            if (!catalog.family && promotion != null && catalog.aliases(productId).none {
                     it.userDefined && itemNameKey(it.name) == promotion.previousKey
                 }) {
                 catalogDao.insert(UserAlias(promotion.previousKey, productId, promotion.previousName))
@@ -747,8 +819,16 @@ internal class ShoppingListRepository(
             for (alias in aliases) catalogDao.insert(UserAlias(itemNameKey(alias), productId, alias))
             val preference = catalog.preference(productId)
             val changedPreference = preference.copy(
-                preferredName = if (name != current.displayName) name else preference.preferredName,
-                categoryId = categoryId.takeIf { edits.category != null } ?: preference.categoryId,
+                preferredName = when {
+                    edits.resetBuiltin -> null
+                    name != current.displayName -> name
+                    else -> preference.preferredName
+                },
+                categoryId = when {
+                    edits.resetBuiltin -> null
+                    edits.category != null -> categoryId
+                    else -> preference.categoryId
+                },
             )
             if (changedPreference != preference) catalogDao.save(changedPreference)
             val edited = current.copy(
@@ -770,7 +850,7 @@ internal class ShoppingListRepository(
                     storeId = purchase.storeId, purchasedBy = purchase.purchasedBy,
                 ))
             }
-            ItemWriteResult.Saved(edited.toItem())
+            ItemWriteResult.Saved(edited.toItem(), renameRejected = rejected)
         }
     }
 
@@ -865,7 +945,7 @@ internal class ShoppingListRepository(
             val name = catalog().preferredUserName(productId) ?: product.name
             val linked = dao.itemsForProduct(productId)
             CatalogDeletion(productId, name, linked.any { !it.isPurchased }, linked.any { it.isPurchased },
-                sets.usingProduct(productId).map { it.name })
+                sets.usingProduct(productId).map { it.name }, database.syncStore().profile() != null)
         }
     }
 
@@ -875,7 +955,7 @@ internal class ShoppingListRepository(
             if (catalogDao.findProduct(productId) == null || sets.usingProduct(productId).isNotEmpty()) {
                 return@changeItems false
             }
-            if (database.syncStore().profile() != null && dao.itemsForProduct(productId).isNotEmpty())
+            if (database.syncStore().profile() != null)
                 return@changeItems false
             dao.deleteForProduct(productId)
             catalogDao.deleteAliases(productId)

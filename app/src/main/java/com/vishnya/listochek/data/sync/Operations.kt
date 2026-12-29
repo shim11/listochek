@@ -11,11 +11,34 @@ import org.json.JSONObject
 
 private val identity = listOf("name", "key", "productId", "categoryId", "categoryName", "setId", "setName", "ingredientId")
 
+internal fun CatalogSnapshot.currentName(row: ShoppingItemEntity): ShoppingItemEntity {
+    val id = row.productId?.takeIf(::containsProduct) ?: return row
+    val name = inputLabel(id) ?: return row
+    val key = itemNameKey(name)
+    return if (row.displayName == name && row.nameKey == key) row
+    else row.copy(displayName = name, nameKey = key)
+}
+
+internal fun JSONObject.listRows() = optJSONArray("items")?.objects().orEmpty() +
+    listOfNotNull(optJSONObject("fields"))
+
+private fun CatalogSnapshot.wireKey(id: String?, name: String) =
+    if (id != null && isBuiltin(id)) "builtin:$id" else "name:${itemNameKey(name)}"
+
+// Only unclaimed requests can be changed. A retry must keep its original hash.
+internal fun CatalogSnapshot.refreshListNames(operation: JSONObject) {
+    for (row in operation.listRows()) {
+        if (!row.has("name")) continue
+        val id = row.optString("productId").takeIf(::containsProduct) ?: continue
+        val name = inputLabel(id) ?: continue
+        row.put("name", name).put("key", wireKey(id, name))
+    }
+}
+
 internal fun CatalogSnapshot.encode(row: ShoppingItemEntity): JSONObject {
     val product = row.productId
-    val builtin = product != null && isBuiltin(product)
     val canonical = product?.let { inputLabel(it) } ?: row.displayName
-    val key = if (builtin) "builtin:$product" else "name:${itemNameKey(canonical)}"
+    val key = wireKey(product, canonical)
     return JSONObject()
         .put("id", row.id).put("key", key).put("name", row.displayName)
         .put("productId", product ?: JSONObject.NULL)

@@ -21,6 +21,23 @@ class PurchaseAnalyzerTest {
     )
     private val russian = PurchaseMatcher(snapshot, "ru-RU")
 
+    @Test fun sharedAliasesRequireClarificationInBothInputModes() {
+        val catalog = CatalogSnapshot(
+            BuiltinCatalog.read { File("src/main/assets/catalog", it).readLines() }, CatalogSettings(),
+            listOf(UserProduct("a", "Масло первое"), UserProduct("b", "Масло второе")), emptyList(),
+            listOf(UserAlias("маслице", "a", "Маслице"), UserAlias("маслице", "b", "Маслице"),
+                UserAlias("масло первое", "b", "Масло первое")), emptyList(),
+        )
+        for (language in listOf(null, "ru-RU")) {
+            val matcher = PurchaseMatcher(catalog, "ru-RU", language)
+            val row = matcher.analyze("Маслице").single()
+            assertTrue(row.needsReview)
+            assertEquals(null, row.productId)
+            assertEquals(setOf("a", "b"), row.options.map { it.productId }.toSet())
+            assertEquals("a", matcher.analyze("Масло первое").single().productId)
+        }
+    }
+
     @Test fun examplesFromSpecification() {
         expect("Молоко", "Молоко")
         expect("Два литра молока", "Молоко|2|л")

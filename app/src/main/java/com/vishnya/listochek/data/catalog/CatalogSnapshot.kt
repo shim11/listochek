@@ -19,6 +19,9 @@ internal data class CatalogEdits(
     val category: CategoryChoice? = null,
     val addedAliases: List<String> = emptyList(),
     val removedAliases: Set<String> = emptySet(),
+    val renameCategory: String? = null,
+    val resetBuiltin: Boolean = false,
+    val confirmedSharedAliases: Set<String> = emptySet(),
 )
 
 internal data class AliasOption(val name: String, val userDefined: Boolean)
@@ -34,13 +37,31 @@ internal class CatalogSnapshot(
     userCategories: List<UserCategory>,
     aliases: List<UserAlias>,
     preferences: List<ProductPreference>,
+    val family: Boolean = false,
 ) {
     private val builtins = builtin.products.associateBy { it.id }
     fun isBuiltin(id: String) = id in builtins
+    fun builtinLabel(id: String?) = builtins[id]?.label(settings.interfaceLanguage)
+    fun builtinCategory(id: String?) = builtins[id]?.categoryId
+    fun isUserCategory(id: String?) = id in categoriesById && id !in categoryTerms
     private val usersById = users.associateBy { it.id }
     private val usersByName = users.associateBy { itemNameKey(it.name) }
+    fun exactUser(name: String) = usersByName[itemNameKey(name)]?.id
     private val aliasesByProduct = aliases.groupBy { it.productId }
-    private val aliasesByName = aliases.associateBy { it.nameKey }
+    private val aliasesByName = aliases.groupBy { it.nameKey }
+    private val primaryNames = buildMap<String, Set<String>> {
+        fun add(id: String, name: String) {
+            val key = itemNameKey(name)
+            put(key, get(key).orEmpty() + id)
+        }
+        users.forEach { add(it.id, it.name) }
+        builtin.products.filter { it.region == null || it.region in settings.regions }.forEach { product ->
+            product.names.filterKeys { it in settings.searchLanguages }.values.forEach { add(product.id, it) }
+        }
+        preferences.forEach { preference ->
+            preference.preferredName?.let { add(preference.productId, it) }
+        }
+    }
     private val preferencesById = preferences.associateBy { it.productId }
     private val categories = builtin.categories.map { CategoryOption(it.id, it.label(settings.interfaceLanguage)) } +
         userCategories.map { CategoryOption(it.id, it.name) }
@@ -54,7 +75,7 @@ internal class CatalogSnapshot(
         builtin.products.filter { it.region == null || it.region in settings.regions }
             .map { product ->
                 val names = product.names.filterKeys { it in settings.searchLanguages }.values
-                val terms = names + product.searchAliases(settings) +
+                val terms = names + listOfNotNull(preference(product.id).preferredName) + product.searchAliases(settings) +
                     aliasesByProduct[product.id].orEmpty().map { it.name }
                 val preference = preference(product.id)
                 val label = preference.preferredName ?: product.label(settings.interfaceLanguage)
@@ -62,7 +83,7 @@ internal class CatalogSnapshot(
                     product.popularity, preference.additions, preference.lastAddedAt)
             } + users.map { product ->
             val preference = preference(product.id)
-            val terms = listOf(product.name) + aliasesByProduct[product.id].orEmpty().map { it.name }
+            val terms = listOfNotNull(product.name, preference.preferredName) + aliasesByProduct[product.id].orEmpty().map { it.name }
             SearchProduct(product.id, preference.preferredName ?: product.name, categoryId(product.id),
                 terms.map(::itemNameKey).toSet(), additions = preference.additions, lastAddedAt = preference.lastAddedAt)
         },
@@ -83,14 +104,17 @@ internal class CatalogSnapshot(
 
     fun resolve(name: String): String? {
         val key = itemNameKey(name)
-        // Уже записанные пользовательские связи остаются в силе при обновлении встроенных имён.
-        return usersByName[key]?.id ?: aliasesByName[key]?.productId ?: search.exact(name)
+        usersByName[key]?.let { return it.id }
+        val users = aliasesByName[key].orEmpty()
+        if (!family && users.size == 1 && primaryNames[key].orEmpty().isEmpty()) return users.single().productId
+        return inputOwners(name).singleOrNull()
     }
 
     fun inputOwners(name: String): List<String> {
         val key = itemNameKey(name)
-        val owned = usersByName[key]?.id ?: aliasesByName[key]?.productId
-        return (listOfNotNull(owned) + search.owners(name)).distinct()
+        val primary = primaryNames[key].orEmpty()
+        if (primary.size == 1) return primary.toList()
+        return (primary + aliasesByName[key].orEmpty().map { it.productId } + search.owners(name)).toList()
     }
 
     val maxInputNameWords = allNameOwners.keys.maxOfOrNull { name -> name.count { it == ' ' } + 1 } ?: 1
@@ -100,7 +124,7 @@ internal class CatalogSnapshot(
     // Встроенный индекс общий для снимков. Частота и список учитываются только при ранжировании.
     private val userVoiceNames by lazy {
         VoiceNameIndex(usersById.values.map { VoiceName(it.id, it.name) } +
-            aliasesByName.values.map { VoiceName(it.productId, it.name) })
+            aliasesByName.values.flatten().map { VoiceName(it.productId, it.name) })
     }
 
     fun voiceCandidates(name: String, active: Set<String>, trace: ((String) -> Unit)?): List<String> =
@@ -122,10 +146,13 @@ internal class CatalogSnapshot(
         usersById[productId]?.let { preference(it.id).preferredName ?: it.name }
 
     fun aliasPromotion(productId: String?, newName: String): AliasPromotion? {
-        val product = usersById[productId] ?: return null
+        val previous = usersById[productId]?.name
+            ?: productId?.takeIf { family && isBuiltin(it) }?.let { preference(it).preferredName }
+            ?: return null
         val key = itemNameKey(newName)
-        if (key == itemNameKey(product.name) || aliasesByName[key]?.productId != product.id) return null
-        return AliasPromotion(product.name, key)
+        if (key == itemNameKey(previous)) return null
+        if (!family && aliasesByName[key].orEmpty().none { it.productId == productId }) return null
+        return AliasPromotion(previous, key)
     }
 
     fun categoryId(productId: String?) =
@@ -168,23 +195,28 @@ internal class CatalogSnapshot(
         removed: Set<String>,
         staged: Set<String>,
         promotion: AliasPromotion? = null,
+        confirmedShared: Boolean = false,
     ): AliasValidation {
         val key = itemNameKey(name)
         if (key == promotion?.promotedKey) return AliasValidation.Existing
         if (key == promotion?.previousKey) {
-            val owner = aliasesByName[key]?.productId
-            return if (owner != null && owner != productId) AliasValidation.Invalid(AliasProblem.CONFLICT)
-            else AliasValidation.Existing
+            return AliasValidation.Existing
         }
         if (key in staged || aliases(productId).any {
                 itemNameKey(it.name) == key && (!it.userDefined || key !in removed)
             }) return AliasValidation.Existing
 
         val owners = allNameOwners[key].orEmpty()
-        if (owners.any { it != productId }) return AliasValidation.Invalid(AliasProblem.CONFLICT)
+        if (!family && owners.any { it != productId }) return AliasValidation.Invalid(AliasProblem.CONFLICT)
         val userAliasRemoved = key in removed && aliasesByProduct[productId].orEmpty().any { it.nameKey == key }
-        if (key == itemNameKey(displayName) || (owners.isNotEmpty() && !userAliasRemoved)) {
+        if (key == itemNameKey(displayName) || (productId in owners && !userAliasRemoved)) {
             return AliasValidation.Invalid(AliasProblem.DUPLICATE)
+        }
+        if (family && primaryNames[key].orEmpty().singleOrNull()?.let { it != productId } == true) {
+            return AliasValidation.Invalid(AliasProblem.CONFLICT)
+        }
+        if (family && !confirmedShared && inputOwners(name).any { it != productId }) {
+            return AliasValidation.Invalid(AliasProblem.SHARED)
         }
         return AliasValidation.New
     }
@@ -201,7 +233,7 @@ internal class CatalogSnapshot(
     }
 }
 
-internal enum class AliasProblem { DUPLICATE, CONFLICT }
+internal enum class AliasProblem { DUPLICATE, CONFLICT, SHARED }
 
 internal sealed interface AliasValidation {
     data object New : AliasValidation

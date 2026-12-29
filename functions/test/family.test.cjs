@@ -392,6 +392,9 @@ test("cloud pilot: Google membership, revocation, bounded reads and denied write
   const payload = {protocol:2, familyId:family.id, membershipId:guestId, clientId:randomUUID(),
     sequence:1, operations:[operation("import",{items:[]})]};
   const send = (user, error, changes={}) => call(user,{...payload,...changes},error,"familySync");
+  const catalog = (user, error, membershipId = guestId) => call(user, {
+    protocol:3, familyId:family.id, membershipId, clientId:payload.clientId, after:0,
+  }, error, "familySync");
   async function read(user, suffix, status, method="GET", body) {
     const response = await fetch("http://"+host+"/v1/projects/"+projectId+"/databases/(default)/documents"+suffix,{
       method, headers:{...(user ? {Authorization:"Bearer "+user.token} : {}),"Content-Type":"application/json"},
@@ -400,6 +403,7 @@ test("cloud pilot: Google membership, revocation, bounded reads and denied write
     assert.equal(response.status,status,suffix);
   }
   await send(guest,"PERMISSION_DENIED");
+  await catalog(guest,"PERMISSION_DENIED");
   await read(guest,list,403);
   await gate.create({familyId:family.id, members:{[owner.uid]:ownerId,[guest.uid]:guestId}});
   await send(outsider,"PERMISSION_DENIED");
@@ -408,6 +412,9 @@ test("cloud pilot: Google membership, revocation, bounded reads and denied write
   await send(guest,"PERMISSION_DENIED",{protocol:1,clientId:undefined,sequence:undefined});
   assert.equal((await db.collection("syncQuotas").get()).size,0);
   const initial = await send(guest);
+  assert.equal((await catalog(guest)).protocol,3);
+  await catalog(outsider,"PERMISSION_DENIED");
+  await catalog(guest,"PERMISSION_DENIED",randomUUID());
   assert.deepEqual(await send(guest),initial);
   await send(owner,undefined,{membershipId:ownerId,clientId:randomUUID(),operations:[operation("import",{items:[]})]});
   await read(guest,list,200);
@@ -429,6 +436,7 @@ test("cloud pilot: Google membership, revocation, bounded reads and denied write
   const otherId = await seed((await call(owner,get)).family,anonymous);
   await gate.update({["members."+anonymous.uid]:otherId});
   await send(anonymous,"PERMISSION_DENIED",{membershipId:otherId});
+  await catalog(anonymous,"PERMISSION_DENIED",otherId);
   await read(anonymous,list,403);
   const current = (await call(owner,get)).family;
   await call(owner,change(current,owner,"remove",{target:guestId}));
@@ -444,6 +452,7 @@ test("cloud pilot: Google membership, revocation, bounded reads and denied write
   await read(guest,list,403);
   await gate.delete();
   await read(owner,list,403);
+  await catalog(owner,"PERMISSION_DENIED",ownerId);
   await send(owner,"PERMISSION_DENIED",{membershipId:ownerId});
 });
 
@@ -455,6 +464,96 @@ async function setupSync() {
     {protocol:1, familyId:family.id, membershipId, operations, ...extra}, error, "familySync");
   return {owner, guest, family, send:request(owner, family.members[0].membershipId), join:request(guest, guestId)};
 }
+
+test("catalog: independent revisions, merge, replay, aliases and legacy purchases", async () => {
+  const {owner, guest, family, send, join} = await setupSync();
+  const client = user => {
+    const membershipId = user === owner ? family.members[0].membershipId :
+      guestId;
+    const base = { protocol:3, clientId:randomUUID(), familyId:family.id, membershipId };
+    const request = (data, error) => call(user, {...base, ...data}, error, "familySync");
+    return {
+      page: after => request({after}),
+      write: (sequence, changes, initial = false, operationId = randomUUID(), error) =>
+        request({sequence, changes, initial, operationId}, error),
+    };
+  };
+  const guestId = (await db.doc("users/"+guest.uid).get()).get("membershipId");
+  const a = client(owner), b = client(guest);
+  const product = (name, id = "user:"+randomUUID()) => ({kind:"product", id, name});
+  const category = name => ({...product(name), kind:"category"});
+  const pref = (id, fields) => ({kind:"preference", id, ...fields});
+  const alias = (id, remove = false) => ({kind:"alias", id, name:"Масло", remove});
+  const first = product("Картофель молодой"), second = product("Молодая картошка");
+  const duplicate = product("  картофель   МОЛОДОЙ ");
+  const ca = category("Огород"), cb = category("ОГОРОД");
+  assert.equal((await a.page(0)).revision, 0);
+  const op = randomUUID();
+  const initial = [ca, first, pref(first.id, {category:ca.id}), pref("b0001",{name:"Картошка"}),
+    alias(first.id)];
+  await a.write(1, initial, true, op);
+  await b.write(1, [cb, duplicate, second, alias(second.id), pref(duplicate.id,{category:"fruit"}),
+    pref("b0001",{name:"Картофелина"})], true);
+  assert.equal((await a.write(1, initial, true, op)).accepted, 1);
+  await a.write(1, [second], true, op, "INVALID_ARGUMENT");
+  const pages = await a.page(0);
+  assert.equal(pages.revision, 2);
+  const events = pages.pages[1].events;
+  assert.equal(events.find(e => e.from === duplicate.id).id, first.id);
+  assert.equal(events.find(e => e.from === cb.id).id, ca.id);
+  assert.equal(events.find(e => e.id === first.id && e.kind === "preference").category, ca.id);
+  assert.ok(events.some(e => e.id === second.id && e.kind === "product"));
+  assert.ok(events.some(e => e.kind === "alias" && e.name === "Картофелина"));
+  await Promise.all([a.write(2,[pref(first.id,{name:"Ранняя"})]), b.write(2,[pref(duplicate.id,{category:"fruit"})])]);
+  const last = (await a.page(2)).pages.at(-1).events[0];
+  assert.equal(last.category,"fruit");
+  assert.equal(last.name,"Ранняя");
+  await a.write(3,[alias(first.id,true),pref(first.id,{name:"Свежая"})]);
+  await b.write(3,[pref(duplicate.id,{name:"Новая"})]);
+  assert.equal((await a.page(5)).pages[0].events[0].name,"Новая");
+  assert.equal((await db.doc("families/"+family.id+"/sync/list").get()).exists,false);
+  const legacy = item("Старая", {productId:first.id});
+  const old = await send([operation("import",{items:[legacy]})], undefined,
+    {protocol:2, clientId:randomUUID(), sequence:1});
+  assert.equal(old.catalogRevision,6);
+  await join([operation("add",{items:[item("Старая картошка",{productId:first.id})]})]);
+  assert.equal((await a.page(0)).revision,6);
+  await a.write(4,[pref(first.id,{category:"user:"+randomUUID()})],false,randomUUID(),"INVALID_ARGUMENT");
+  await a.write(4,[{kind:"delete", id:first.id}],false,randomUUID(),"INVALID_ARGUMENT");
+  await a.write(4,[{...first, additions:42}],false,randomUUID(),"INVALID_ARGUMENT");
+  await a.write(4,[alias("b9999")],false,randomUUID(),"INVALID_ARGUMENT");
+  const many = Array.from({length:360}, (_,i) => product("Товар "+i));
+  for (let i=0; i<9; i++) await a.write(i+4,many.slice(i*40,i*40+40),true);
+  const part = await b.page(6);
+  assert.equal(part.pages.length,8);
+  assert.equal((await b.page(14)).pages[0].events.length,40);
+  const rename = (name) => [product(name, first.id), pref(first.id, {name})];
+  const renameId = randomUUID();
+  const renamed = await a.write(13, rename("Картофель с фермы"), false, renameId);
+  assert.equal((await a.write(13, rename("Картофель с фермы"), false, renameId)).accepted, renamed.accepted);
+  const received = await b.page(renamed.accepted - 1);
+  assert.equal(received.pages.length, 1);
+  const additions = page => page.events.filter(e => e.kind === "alias" && !e.remove);
+  assert.deepEqual(additions(received.pages[0]), [
+    {kind:"alias", id:first.id, name:first.name, remove:false},
+  ]);
+  assert.equal(received.pages[0].events.find(e => e.kind === "product").name, "Картофель с фермы");
+  await a.write(14, rename("  КАРТОФЕЛЬ  С ФЕРМЫ "));
+  await a.write(15, [...rename(second.name), alias(first.id)]);
+  const [format, conflict] = (await b.page(renamed.accepted)).pages;
+  assert.deepEqual(additions(format), []);
+  assert.deepEqual(additions(conflict), [alias(first.id)]);
+  assert.equal(conflict.events.find(e => e.kind === "product").name, "  КАРТОФЕЛЬ  С ФЕРМЫ ");
+  assert.equal(conflict.events.find(e => e.kind === "preference").name, "  КАРТОФЕЛЬ  С ФЕРМЫ ");
+  await b.write(4, [pref("b0001", {name:"Картошечка домашняя"})]);
+  await b.write(5, [pref("b0001", {name:null})]);
+  const [override, reset] = (await a.page(conflict.revision)).pages;
+  assert.deepEqual(additions(override), [{kind:"alias", id:"b0001", name:"Картошка", remove:false}]);
+  assert.deepEqual(additions(reset), []);
+  assert.equal(reset.events[0].name, null);
+  await db.doc("users/"+guest.uid).update({membershipId:randomUUID()});
+  await assert.rejects(b.page(0), /PERMISSION_DENIED/);
+});
 
 test("sync: scoped clear, private undo, lost replies and concurrent changes", async () => {
   const {send, join, family, guest} = await setupSync();
@@ -798,6 +897,9 @@ test("sync: membership, validation, quotas and Firestore boundaries", async () =
   for (const secret of ["receipts","retired","members"]) await read(owner,"/"+path+"/"+secret,403);
   await read(owner,"/invitations",403);
   await read(owner,"/syncQuotas",403);
+  await read(owner,"/catalogQuotas",403);
+  await read(owner,"/"+path+"/sync/catalog",403);
+  await read(owner,"/"+path+"/catalogPages",403);
   await read(owner,":runQuery",403,"POST",{structuredQuery:{from:[{collectionId:"items",allDescendants:true}]}});
   const outsider = await account();
   await read(outsider,"/"+path+"/items",403);

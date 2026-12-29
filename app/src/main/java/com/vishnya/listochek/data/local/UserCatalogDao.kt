@@ -13,8 +13,8 @@ internal data class UserProduct(@PrimaryKey val id: String, val name: String)
 @Entity(tableName = "user_categories", indices = [androidx.room.Index(value = ["nameKey"], unique = true)])
 internal data class UserCategory(@PrimaryKey val id: String, val name: String, val nameKey: String)
 
-@Entity(tableName = "user_aliases")
-internal data class UserAlias(@PrimaryKey val nameKey: String, val productId: String, val name: String)
+@Entity(tableName = "user_aliases", primaryKeys = ["nameKey", "productId"])
+internal data class UserAlias(val nameKey: String, val productId: String, val name: String)
 
 @Entity(tableName = "product_preferences")
 internal data class ProductPreference(
@@ -51,7 +51,10 @@ internal interface UserCatalogDao {
     @Insert
     suspend fun insert(category: UserCategory)
 
-    @Insert
+    @androidx.room.Update
+    suspend fun renameCategory(category: UserCategory)
+
+    @Upsert
     suspend fun insert(alias: UserAlias)
 
     @Upsert

@@ -14,13 +14,14 @@ internal interface SyncProvider {
     suspend fun exchange(profile: Profile, operation: JSONObject): JSONObject
     suspend fun recover(profile: Profile, operation: JSONObject, hash: String): JSONObject =
         throw Rejected("recovery unavailable")
+    suspend fun catalog(profile: Profile, operation: JSONObject? = null): JSONObject? = null
     suspend fun events(scope: Scope, after: Long, through: Long): List<JSONObject> = emptyList()
     fun validateImport(operation: JSONObject) = Unit
 }
 
 internal class Rejected(message: String) : Exception(message)
 internal enum class Delivery { Sent, Idle, Waiting, Blocked, Recover }
-internal enum class SyncConflict { SkippedRows, DeletedEdit }
+internal enum class SyncConflict { SkippedRows, DeletedEdit, RenameRejected }
 
 internal class SyncEngine(
     context: Context,
@@ -40,24 +41,42 @@ internal class SyncEngine(
         db.syncScope = active
     }
 
-    suspend fun connect(scope: Scope, replace: Profile? = null): Profile = db.withTransaction {
-        val start = SyncLog.now()
+    suspend fun connect(scope: Scope, replace: Profile? = null): Profile {
         val generation = session()
+        val current = store.profile()
+        val proposed = current?.takeIf { it.scope == scope }
+            ?: Profile(scope.uid, scope.familyId, scope.membershipId, UUID.randomUUID().toString())
+        check(active() == scope)
+        val capability = if (proposed.catalogCursor < 0) provider.catalog(proposed) else null
+        if (capability != null) check(capability.getInt("protocol") == 3 && capability.getLong("revision") >= 0)
+        return db.withTransaction {
+            check(active() == scope && session() == generation)
+            connectLocal(scope, replace, proposed, capability, generation)
+        }
+    }
+
+    private suspend fun connectLocal(
+        scope: Scope, replace: Profile?, proposed: Profile, capability: JSONObject?, generation: Long,
+    ): Profile {
+        val start = SyncLog.now()
         check(active() == scope)
         val previous = store.profile()
         if (replace != null) {
             check(previous == replace && previous.scope != scope)
             check(store.queue().all { it.scope == previous.scope })
+            if (previous.catalogCursor >= 0) snapshot.detachCatalog(previous)
             val slot = store.nextArchiveSlot()
             check(store.archiveProfile(slot) == 1)
             store.archiveQueue(slot)
+            store.archiveRedirects(slot)
         } else if (previous != null) {
             check(previous.scope == scope)
             SyncLog.event("profile_restored", "ready=${previous.ready} revision=${previous.revision}")
-            return@withTransaction previous
+            if (previous.catalogCursor >= 0) repository.repairFamilyNames(recoverQueue = true)
+            return initializeCatalog(previous, capability, generation)
         }
         check(store.queue().isEmpty())
-        val profile = Profile(scope.uid, scope.familyId, scope.membershipId, UUID.randomUUID().toString())
+        val profile = proposed
         snapshot.save(profile)
         val catalog = repository.catalog()
         val rows = JSONArray()
@@ -66,9 +85,44 @@ internal class SyncEngine(
         provider.validateImport(payload)
         check(active() == scope && session() == generation)
         store.insert(profile)
+        val connected = initializeCatalog(profile, capability, generation)
         store.insert(profile.pending(payload))
         SyncLog.event("import_queued", "op=${SyncLog.trace(profile.importId)} replaced=${replace != null}", start)
-        profile
+        return connected
+    }
+
+    private suspend fun initializeCatalog(profile: Profile, capability: JSONObject?, generation: Long): Profile {
+        if (capability == null || profile.catalogCursor >= 0) return profile
+        snapshot.saveRecovery(profile, "catalog-" + profile.importId)
+        val initialized = profile.copy(catalogCursor = 0, catalogTarget = capability.getLong("revision"))
+        store.update(initialized)
+        CatalogChanges.read(db.userCatalogDao()).enqueue(store, initialized)
+        check(active() == profile.scope && session() == generation)
+        return initialized
+    }
+
+    suspend fun observeCatalog(scope: Scope, revision: Long) = db.withTransaction {
+        val current = store.profile() ?: return@withTransaction
+        if (current.scope == scope && active() == scope && current.catalogCursor >= 0 &&
+            revision > current.catalogTarget) store.update(current.copy(catalogTarget = revision))
+    }
+
+    private suspend fun pullCatalog(generation: Long): Delivery? {
+        val profile = store.profile() ?: return null
+        if (profile.catalogCursor < 0 || profile.catalogCursor >= profile.catalogTarget) return null
+        val head = store.head()
+        if (head?.awaitingAck == true || head?.isCatalog == true && head.acceptedRevision == 0L) return null
+        if (active() != profile.scope || session() != generation) return Delivery.Blocked
+        val reply = requireNotNull(provider.catalog(profile))
+        val rejected = db.withTransaction {
+            if (active() != profile.scope || session() != generation) return@withTransaction null
+            if (store.profile() != profile || store.head()?.awaitingAck == true) return@withTransaction false
+            val rejected = CatalogPages(repository).apply(profile, reply)
+            check(active() == profile.scope && session() == generation)
+            rejected
+        } ?: return Delivery.Blocked
+        if (rejected && active() == profile.scope && session() == generation) conflict(SyncConflict.RenameRejected)
+        return Delivery.Sent
     }
 
     private suspend fun canRecover(head: Pending): Boolean {
@@ -83,6 +137,7 @@ internal class SyncEngine(
         if (active() != profile.scope || head.scope != profile.scope) {
             return@withTransaction Delivery.Blocked to null
         }
+        if (head.acceptedRevision > 0) return@withTransaction Delivery.Waiting to null
         val hash = head.fullHash
         if (head.failure != null && (hash == null || head.failure.startsWith("STOP:") ||
                 !profile.ready || !canRecover(head))) {
@@ -93,7 +148,7 @@ internal class SyncEngine(
             SyncLog.event("waiting", "retryMs=${(head.retryAt - now).coerceAtLeast(0)} leaseMs=${(head.leaseUntil - now).coerceAtLeast(0)}")
             return@withTransaction Delivery.Waiting to null
         }
-        if (!profile.ready) {
+        if (!profile.ready && !head.isCatalog) {
             check(head.operationId == profile.importId)
             snapshot.verified(profile)
         }
@@ -106,6 +161,11 @@ internal class SyncEngine(
     suspend fun deliver(): Delivery {
         val generation = session()
         val started = SyncLog.now()
+        try {
+            pullCatalog(generation)?.let { return it }
+        } catch (error: IOException) {
+            return Delivery.Waiting
+        }
         val (status, pending) = claim(generation)
         if (pending == null) return status
         val trace = SyncLog.trace(pending.operationId)
@@ -117,6 +177,32 @@ internal class SyncEngine(
             val request = SyncLog.now()
             SyncLog.event("request", "op=$trace sequence=${profile.sequence + 1}")
             val operation = JSONObject(pending.payload)
+            if (pending.isCatalog) {
+                val reply = requireNotNull(provider.catalog(profile, operation))
+                return db.withTransaction {
+                    if (!owns(pending) || active() != pending.scope || session() != generation)
+                        return@withTransaction Delivery.Blocked
+                    val current = requireNotNull(store.profile())
+                    val accepted = reply.getLong("accepted")
+                    val revision = reply.getLong("revision")
+                    check(reply.getInt("protocol") == 3 && reply.getString("operationId") == pending.operationId)
+                    check(current.catalogSequence == profile.catalogSequence && accepted in 1..revision)
+                    // Ответ подтверждает запись в журнал. Результат переименования
+                    // узнаём из его собственной ревизии, даже после перезапуска.
+                    if (!operation.getBoolean("initial") && operation.getJSONArray("changes").objects()
+                            .any { it.getString("kind") == "product" }) {
+                        check(accepted > current.catalogCursor)
+                        store.update(pending.copy(
+                            payload = operation.put("acceptedRevision", accepted).toString(),
+                            lease = null, leaseUntil = 0, attempts = 0, retryAt = 0,
+                        ))
+                    } else check(store.acknowledge(pending.operationId, requireNotNull(pending.lease)) == 1)
+                    store.update(current.copy(catalogSequence = current.catalogSequence + 1,
+                        catalogTarget = maxOf(current.catalogTarget, revision)))
+                    check(active() == pending.scope && session() == generation)
+                    Delivery.Sent
+                }
+            }
             val hash = pending.fullHash
             val reply = if (hash == null) provider.exchange(profile, operation)
                 else provider.recover(profile, operation, hash)
@@ -126,7 +212,7 @@ internal class SyncEngine(
             val applying = SyncLog.now()
             val result = db.withTransaction {
                 if (!owns(pending) || active() != pending.scope || session() != generation) return@withTransaction Delivery.Blocked
-                check(store.profile() == profile)
+                check(store.profile()?.copy(catalogTarget = profile.catalogTarget) == profile)
                 if (reply.has("cancellation")) {
                     check(hash != null)
                     applyCancellation(profile, pending, reply, events)
@@ -203,6 +289,7 @@ internal class SyncEngine(
         val profile = store.profile() ?: return false
         if (!profile.ready || profile.scope != scope || active() != scope) return false
         val revision = reply.getLong("revision")
+        if (profile.catalogCursor >= 0 && reply.optLong("catalogRevision") > profile.catalogCursor) return false
         if (revision <= profile.revision) return true
         // Отправитель получит события вместе с подтверждением. Проверяем ещё раз в транзакции.
         if (store.head()?.awaitingAck == true) {
@@ -215,6 +302,7 @@ internal class SyncEngine(
             val current = store.profile() ?: return@withTransaction false
             if (current.scope != scope || current.importId != profile.importId || active() != scope || session() != generation)
                 return@withTransaction false
+            if (current.catalogCursor >= 0 && reply.optLong("catalogRevision") > current.catalogCursor) return@withTransaction false
             if (revision <= current.revision) return@withTransaction true
             // Пока возможен потерянный ответ, адреса объединённых строк известны только серверу.
             if (store.head()?.awaitingAck == true) return@withTransaction false
@@ -269,7 +357,11 @@ internal class SyncEngine(
         val aliases = ack?.getJSONObject("aliases") ?: JSONObject()
         val local = items.itemsToClear(false).associateBy { it.id }.toMutableMap()
         val original = local.toMap()
-        for (key in aliases.keys()) local[key]?.let { local.putIfAbsent(aliases.getString(key), it) }
+        for (key in aliases.keys()) {
+            val target = aliases.getString(key)
+            val existing = local[key] ?: continue
+            if (target !in local) local[target] = existing
+        }
         val result = linkedMapOf<String, JSONObject>()
         for (row in reply.getJSONArray("items").objects()) {
             val id = row.getString("id")
@@ -279,7 +371,9 @@ internal class SyncEngine(
         val provisional = ack?.getString("operationId")
         val cleared = provisional != null && history.find(provisional) == null
         if (provisional != null) history.delete(provisional)
-        val catalog = FamilyCatalog(repository)
+        val before = if (profile.catalogCursor >= 0) CatalogChanges.read(db.userCatalogDao()) else null
+        val catalog = FamilyCatalog(repository, profile.catalogCursor >= 0,
+            maxOf(profile.catalogTarget, reply.optLong("catalogRevision")) > profile.catalogCursor)
         for (event in events) {
             val at = event.getLong("revision")
             if (at <= profile.revision) continue
@@ -290,7 +384,7 @@ internal class SyncEngine(
                 val id = event.getString("eventId")
                 if (cleared && ack.getLong("revision") == at) continue
                 val item = event.getJSONObject("item")
-                val row = catalog.resolve(item, null)
+                val row = catalog.resolve(item, null, historical = true)
                 val purchase = with(repository) {
                     row.purchaseSnapshot(id, event.getLong("time"), item.getString("categoryName"))
                 }
@@ -302,6 +396,7 @@ internal class SyncEngine(
         val ignored = if (skipped == null) emptySet() else List(skipped.length()) { skipped.getString(it) }.toSet()
         for (next in store.queue()) {
             check(next.scope == profile.scope && next.lease == null)
+            if (next.isCatalog) continue
             val op = JSONObject(next.payload)
             val id = op.optString("id")
             if (aliases.has(id)) op.put("id", aliases.getString(id))
@@ -336,7 +431,7 @@ internal class SyncEngine(
                         if (key in result || (op.getString("source") == provisional && key in ignored)) continue
                         val restored = fresh.getString(i)
                         val row = local[restored] ?: continue
-                        result.putIfAbsent(restored, catalog.encode(row))
+                        if (restored !in result) result[restored] = catalog.encode(row)
                     }
                 }
                 "delete" -> result.remove(target)
@@ -378,6 +473,10 @@ internal class SyncEngine(
             val previous = original[row.id]
             if (previous == null) items.insert(row) else if (previous != row) items.update(row)
         }
-        store.update(profile.copy(revision = revision, ready = true, sequence = profile.sequence + if (ack == null) 0 else 1))
+        // Legacy list rows can introduce a missing product. Bootstrap only those new entries.
+        if (before != null) CatalogChanges.read(db.userCatalogDao()).enqueue(store, profile, before, initial = true)
+        val target = maxOf(requireNotNull(store.profile()).catalogTarget, reply.optLong("catalogRevision"))
+        store.update(profile.copy(revision = revision, ready = true, catalogTarget = target,
+            sequence = profile.sequence + if (ack == null) 0 else 1))
     }
 }

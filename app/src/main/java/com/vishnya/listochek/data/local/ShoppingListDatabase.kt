@@ -18,9 +18,10 @@ import com.vishnya.listochek.data.sync.SyncStore
         ShoppingItemEntity::class, UserProduct::class, UserCategory::class,
         UserAlias::class, ProductPreference::class, VoiceCorrection::class,
         ProductSet::class, ProductSetItem::class, ProductSetAlias::class, PurchaseHistoryEntity::class,
-        Profile::class, Pending::class,
+        Profile::class, Pending::class, com.vishnya.listochek.data.sync.CatalogRedirect::class,
+        com.vishnya.listochek.data.sync.PrivateProduct::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = true,
 )
 internal abstract class ShoppingListDatabase : RoomDatabase() {
@@ -36,9 +37,23 @@ internal abstract class ShoppingListDatabase : RoomDatabase() {
     companion object {
         fun open(context: Context, name: String = "listochek.db"): ShoppingListDatabase {
             return Room.databaseBuilder(context.applicationContext, ShoppingListDatabase::class.java, name)
-                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6, migration6To7, migration7To8, migration8To9)
+                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6, migration6To7, migration7To8, migration8To9, migration9To10)
                 .build()
                 .apply { builtinCatalog = lazy { BuiltinCatalog.load(context.applicationContext.assets) } }
+        }
+
+        internal val migration9To10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE aliases_v10 (nameKey TEXT NOT NULL, productId TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(nameKey, productId))")
+                db.execSQL("INSERT INTO aliases_v10 SELECT nameKey, productId, name FROM user_aliases")
+                db.execSQL("DROP TABLE user_aliases")
+                db.execSQL("ALTER TABLE aliases_v10 RENAME TO user_aliases")
+                db.execSQL("CREATE TABLE catalog_private (id TEXT NOT NULL PRIMARY KEY)")
+                db.execSQL("CREATE TABLE catalog_redirects (source TEXT NOT NULL, target TEXT NOT NULL, slot INTEGER NOT NULL, PRIMARY KEY(slot, source))")
+                db.execSQL("ALTER TABLE sync_profile ADD COLUMN catalogCursor INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE sync_profile ADD COLUMN catalogSequence INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE sync_profile ADD COLUMN catalogTarget INTEGER NOT NULL DEFAULT 0")
+            }
         }
 
         internal val migration8To9 = object : Migration(8, 9) {

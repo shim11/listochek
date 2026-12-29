@@ -45,6 +45,20 @@ class SyncTest {
     }
 
     @Test
+    fun cloudRequiresBothRevisionsAndAnEmptyOutbox() {
+        val profile = Profile(scope.uid, scope.familyId, scope.membershipId, "client", revision = 7,
+            ready = true, catalogCursor = 4, catalogTarget = 4)
+        assertTrue(profile.confirmedBy(scope, null, 7, 4))
+        assertFalse(profile.confirmedBy(scope, null, 6, 4))
+        assertFalse(profile.confirmedBy(scope, null, 7, 3))
+        assertFalse(profile.confirmedBy(scope, null, 7, null))
+        assertFalse(profile.copy(catalogCursor = -1).confirmedBy(scope, null, 7, 4))
+        assertFalse(profile.copy(catalogTarget = 5).confirmedBy(scope, null, 7, 5))
+        assertFalse(profile.confirmedBy(scope, profile.pending(profile.operation("catalog")), 7, 4))
+        assertFalse(profile.confirmedBy(scope.copy(uid = "other"), null, 7, 4))
+    }
+
+    @Test
     fun importApprovalIsBoundToMembershipAndSession() {
         val first = ImportConsent(null, scope, 1)
         assertEquals(!com.vishnya.listochek.BuildConfig.DEMO, first.requiresApproval(null))
@@ -57,6 +71,74 @@ class SyncTest {
         assertTrue(next.requiresApproval(next.copy(target = scope)))
         assertFalse(next.requiresApproval(next))
         assertFalse(ImportConsent(previous, scope, 2).requiresApproval(null))
+    }
+
+    @Test
+    fun migrateNineAndResumeCatalogWithoutRepeatingListImport() = runBlocking {
+        val assets = InstrumentationRegistry.getInstrumentation().context.assets
+        val schema = assets.open("${ShoppingListDatabase::class.java.name}/9.json").bufferedReader().use { it.readText() }
+        val metadata = JSONObject(schema).getJSONObject("database")
+        val client = UUID.randomUUID().toString()
+        val product = "user:" + UUID.randomUUID()
+        context.getDatabasePath(name).parentFile?.mkdirs()
+        SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(name), null).use { sql ->
+            for (entity in metadata.getJSONArray("entities").objects()) {
+                val table = entity.getString("tableName")
+                sql.execSQL(entity.getString("createSql").replace("${'$'}{TABLE_NAME}", table))
+                for (index in entity.optJSONArray("indices")?.objects().orEmpty()) {
+                    sql.execSQL(index.getString("createSql").replace("${'$'}{TABLE_NAME}", table))
+                }
+            }
+            val setup = metadata.getJSONArray("setupQueries")
+            for (i in 0 until setup.length()) sql.execSQL(setup.getString(i))
+            sql.execSQL("INSERT INTO sync_profile(uid,familyId,membershipId,importId,revision,ready,sequence,slot) " +
+                "VALUES ('alice','family','membership',?,15,1,7,1)", arrayOf(client))
+            sql.execSQL("INSERT INTO user_products VALUES (?, 'Чай')", arrayOf(product))
+            sql.execSQL("INSERT INTO user_aliases VALUES ('чайок',?,'Чайок')", arrayOf(product))
+            sql.execSQL("INSERT INTO product_preferences VALUES (?,NULL,NULL,17,42)", arrayOf(product))
+            sql.version = 9
+        }
+        open()
+        val provider = object : SyncProvider by fake {
+            val pages = JSONArray()
+            override suspend fun catalog(profile: Profile, operation: JSONObject?): JSONObject {
+                val reply = JSONObject().put("protocol", 3)
+                if (operation != null) {
+                    val sequence = profile.catalogSequence + 1
+                    assertEquals(pages.length() + 1L, sequence)
+                    pages.put(JSONObject().put("revision", sequence).put("events", operation.getJSONArray("changes")))
+                    reply.put("accepted", sequence).put("operationId", operation.getString("operationId"))
+                } else reply.put("pages", JSONArray(pages.objects().drop(profile.catalogCursor.coerceAtLeast(0).toInt())))
+                return reply.put("revision", pages.length())
+            }
+        }
+        val engine = SyncEngine(context, db, provider, { active }, session = { session })
+        val profile = engine.connect(scope)
+        assertEquals(client, profile.importId)
+        assertEquals(7L, profile.sequence)
+        assertEquals(15L, profile.revision)
+        assertEquals(17L, db.userCatalogDao().preferences().single().additions)
+        val queued = db.syncStore().queue().single()
+        assertTrue(queued.isCatalog)
+        assertFalse(queued.payload.contains("additions"))
+        assertEquals(Delivery.Sent, engine.deliver())
+        db.close()
+        open()
+        val resumed = SyncEngine(context, db, provider, { active }, session = { session })
+        assertEquals(1L, resumed.connect(scope).catalogSequence)
+        assertEquals(Delivery.Sent, resumed.deliver())
+        assertEquals(Delivery.Idle, resumed.deliver())
+        assertEquals(1L, db.syncStore().profile()!!.catalogCursor)
+        assertEquals("Чайок", db.userCatalogDao().aliases().single().name)
+        assertEquals(0, fake.calls)
+        val remote = "user:" + UUID.randomUUID()
+        db.userCatalogDao().insert(com.vishnya.listochek.data.local.UserProduct(remote, "Семейный товар"))
+        val previous = db.syncStore().profile()!!
+        active = scope.copy(uid = "bob", membershipId = "new")
+        resumed.connect(active!!, previous)
+        assertTrue(db.syncStore().queue().none { it.payload.contains(remote) })
+        assertEquals(17L, db.userCatalogDao().preferences().single().additions)
+        assertEquals(previous.copy(slot = 2), db.syncStore().archivedProfile(2))
     }
 
     @Test
@@ -355,6 +437,119 @@ class SyncTest {
     }
 
     @Test
+    fun upgradeRepairsOnlyLinkedCurrentNamesWithoutQueueOrHistoryChanges() = runBlocking {
+        open()
+        val repo = ShoppingListRepository(db)
+        val first = (repo.addItem("Чай с травами") as ItemWriteResult.Saved).item
+        val second = (repo.addItem("Чай с жасмином") as ItemWriteResult.Saved).item
+        repo.editItem(first.id, first.displayName, "2", "шт.", "с рынка")
+        repo.setPurchased(first.id, true)
+        val items = db.shoppingItemDao()
+        val saved = items.findById(first.id)!!
+        val history = repo.history.find(saved.currentPurchaseHistoryId!!)!!
+        val prefs = db.userCatalogDao().preferences()
+        val profile = Profile(scope.uid, scope.familyId, scope.membershipId, UUID.randomUUID().toString(),
+            ready = true, catalogCursor = 5, catalogTarget = 5)
+        db.syncStore().insert(profile)
+        val broken = saved.copy(displayName = second.displayName, nameKey = itemNameKey(second.displayName))
+        items.update(broken)
+        val orphan = broken.copy(id = UUID.randomUUID().toString(), productId = "user:" + UUID.randomUUID(),
+            currentPurchaseHistoryId = null, isPurchased = false, sortKey = 100)
+        items.insert(orphan)
+        db.close()
+        val engine = open()
+        val restored = ShoppingListRepository(db)
+        assertEquals(first.displayName, restored.observeItems().first().single { it.id == first.id }.displayName)
+        assertEquals(saved, db.shoppingItemDao().findById(first.id))
+        assertEquals(orphan, db.shoppingItemDao().findById(orphan.id))
+        assertEquals(history, restored.history.find(history.id))
+        assertEquals(prefs, db.userCatalogDao().preferences())
+        assertEquals(profile, engine.connect(scope))
+        assertEquals(Delivery.Idle, engine.deliver())
+        assertTrue(db.syncStore().queue().isEmpty())
+        assertEquals(0, fake.calls)
+    }
+
+    @Test
+    fun listAndCatalogInEitherOrderKeepStableIdsAndNeverRestoreLateNames() = runBlocking {
+        val engine = open()
+        val repo = ShoppingListRepository(db)
+        val known = (repo.addItem("Кофе с орехом") as ItemWriteResult.Saved).item
+        val profile = Profile(scope.uid, scope.familyId, scope.membershipId, UUID.randomUUID().toString(),
+            ready = true, catalogCursor = 0, catalogTarget = 0)
+        val store = db.syncStore()
+        store.insert(profile)
+        val other = "user:" + UUID.randomUUID()
+        val row = repo.catalog().encode(db.shoppingItemDao().findById(known.id)!!)
+            .put("productId", other).put("id", UUID.randomUUID().toString())
+        val reply = JSONObject().put("protocol", 2).put("revision", 1).put("items", JSONArray().put(row))
+        assertTrue(engine.receive(scope, reply))
+        assertEquals(other, db.shoppingItemDao().itemsToClear(false).single().productId)
+        assertNull(db.userCatalogDao().findProduct(other))
+        val renamed = "Кофе с кардамоном"
+        val page = JSONObject().put("revision", 1).put("events", JSONArray().put(
+            JSONObject().put("kind", "product").put("id", other).put("name", renamed)))
+        val catalog = JSONObject().put("protocol", 3).put("revision", 1).put("pages", JSONArray().put(page))
+        db.withTransaction { CatalogPages(repo).apply(store.profile()!!, catalog) }
+        assertEquals(renamed, db.shoppingItemDao().itemsToClear(false).single().displayName)
+        assertTrue(engine.receive(scope, reply.put("revision", 2).put("catalogRevision", 1)))
+        assertEquals(renamed, db.shoppingItemDao().itemsToClear(false).single().displayName)
+        assertTrue(store.queue().isEmpty())
+    }
+
+    @Test
+    fun laterOfflineRenameSurvivesEarlierRejectionAndOnlyAcceptedNamesReachList() = runBlocking {
+        open()
+        val repo = ShoppingListRepository(db)
+        val first = (repo.addItem("Чай садовый") as ItemWriteResult.Saved).item
+        val product = first.productId!!
+        val store = db.syncStore()
+        store.insert(Profile(scope.uid, scope.familyId, scope.membershipId, UUID.randomUUID().toString(),
+            ready = true, catalogCursor = 0))
+        val conflicts = mutableListOf<SyncConflict>()
+        val provider = object : SyncProvider by fake {
+            val pages = JSONArray()
+            val sentNames = mutableListOf<String>()
+            override suspend fun catalog(profile: Profile, operation: JSONObject?): JSONObject {
+                val result = JSONObject().put("protocol", 3)
+                if (operation == null) {
+                    result.put("pages", JSONArray(pages.objects().drop(profile.catalogCursor.toInt())))
+                } else {
+                    val events = JSONArray(operation.getJSONArray("changes").toString())
+                    val accepted = if (pages.length() == 0) first.displayName else "Чай летний"
+                    for (event in events.objects()) event.put("name", accepted)
+                    pages.put(JSONObject().put("revision", pages.length() + 1).put("events", events))
+                    result.put("operationId", operation.getString("operationId")).put("accepted", pages.length())
+                }
+                return result.put("revision", pages.length())
+            }
+
+            override suspend fun exchange(profile: Profile, operation: JSONObject): JSONObject {
+                val fields = operation.getJSONObject("fields")
+                sentNames += fields.getString("name")
+                return fake.exchange(profile, operation)
+            }
+        }
+        val engine = SyncEngine(context, db, provider, { active }, conflict = { conflicts.add(it) })
+        fake.items.put(repo.catalog().encode(db.shoppingItemDao().findById(first.id)!!))
+        repo.editItem(first.id, "Чай занятый", "", "", "")
+        repo.editItem(first.id, "Чай летний", "", "", "")
+        assertEquals(Delivery.Sent, engine.deliver())
+        assertEquals(Delivery.Sent, engine.deliver())
+        assertEquals("Чай летний", db.shoppingItemDao().findById(first.id)!!.displayName)
+        assertEquals(listOf(SyncConflict.RenameRejected), conflicts)
+        assertEquals(Delivery.Sent, engine.deliver())
+        assertEquals(listOf(first.displayName), provider.sentNames)
+        assertEquals("Чай летний", db.shoppingItemDao().findById(first.id)!!.displayName)
+        repeat(3) { assertEquals(Delivery.Sent, engine.deliver()) }
+        assertEquals(Delivery.Idle, engine.deliver())
+        assertEquals(listOf(first.displayName, "Чай летний"), provider.sentNames)
+        assertEquals(listOf(SyncConflict.RenameRejected), conflicts)
+        assertEquals(product, repo.catalog().exactUser("Чай летний"))
+        assertTrue(store.queue().isEmpty())
+    }
+
+    @Test
     fun staleSnapshotAndUnsentEdits() = runBlocking {
         val engine = open()
         val repo = ShoppingListRepository(db)
@@ -549,10 +744,14 @@ class SyncTest {
         val items = db.shoppingItemDao()
         val original = items.findById(row.id)!!
         val first = UUID.randomUUID().toString()
-        val engine = SyncEngine(context, db, FirebaseSyncProvider(
+        val legacy = FirebaseSyncProvider(
             com.google.firebase.auth.FirebaseAuth.getInstance(),
             com.google.firebase.functions.FirebaseFunctions.getInstance("me-west1"),
-        ), { active })
+        )
+        // Validate the list request locally, without a signed-in account or a capability probe.
+        val engine = SyncEngine(context, db, object : SyncProvider by legacy {
+            override suspend fun catalog(profile: Profile, operation: JSONObject?): JSONObject? = null
+        }, { active })
         val files = context.noBackupFilesDir.listFiles().orEmpty().toSet()
         try {
             db.withTransaction {
@@ -590,7 +789,7 @@ class SyncTest {
         val started = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
         private val receipts = mutableMapOf<String, JSONObject>()
-        private val items = JSONArray()
+        val items = JSONArray()
 
         override suspend fun events(scope: Scope, after: Long, through: Long): List<JSONObject> {
             started.complete(Unit)

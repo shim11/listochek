@@ -41,6 +41,31 @@ internal class FirebaseSyncProvider(
         return JSONObject(reply.data as Map<*, *>)
     }
 
+    override suspend fun catalog(profile: Profile, operation: JSONObject?): JSONObject? {
+        val scope = profile.scope
+        checkAccount(scope)
+        val request = mutableMapOf<String, Any>(
+            "protocol" to 3, "clientId" to profile.importId,
+            "familyId" to scope.familyId, "membershipId" to scope.membershipId,
+        )
+        if (operation == null) request["after"] = profile.catalogCursor.coerceAtLeast(0)
+        else {
+            request["sequence"] = profile.catalogSequence + 1
+            request["operationId"] = operation.getString("operationId")
+            request["initial"] = operation.getBoolean("initial")
+            request["changes"] = requireNotNull(encode(operation.getJSONArray("changes")))
+        }
+        val reply = try {
+            functions.getHttpsCallable("familySync").withTimeout(35, TimeUnit.SECONDS)
+                .call(request).awaitResult()
+        } catch (failure: Rejected) {
+            if (profile.catalogCursor < 0 && failure.message == "INVALID_ARGUMENT") return null
+            throw failure
+        }
+        checkAccount(scope)
+        return JSONObject(reply.data as Map<*, *>)
+    }
+
     override fun validateImport(operation: JSONObject) {
         val rows = operation.getJSONArray("items")
         if (rows.length() > 200 || operation.toString().toByteArray().size > 256 * 1024 - 1024)
@@ -110,10 +135,12 @@ internal class FirebaseSyncProvider(
                         SyncLog.event("listener_source", "cache=$cached")
                     }
                     val result = runCatching {
-                        if (doc.metadata.isFromCache || doc.metadata.hasPendingWrites() || !doc.exists()) null
+                        if (doc.metadata.isFromCache || doc.metadata.hasPendingWrites() || !doc.exists() ||
+                            doc.getBoolean("initialized") != true) null
                         else JSONObject().put("protocol", 2)
                             .put("revision", doc.getLong("revision"))
                             .put("eventRevision", doc.getLong("eventRevision"))
+                            .put("catalogRevision", doc.getLong("catalogRevision"))
                             .put("items", JSONArray(requireNotNull(doc.getString("snapshot"))))
                     }
                     latest = result.getOrNull()

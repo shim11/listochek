@@ -5,6 +5,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
@@ -63,7 +66,9 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -106,6 +111,8 @@ internal fun ShoppingItemEditor(
     var unit by rememberSaveable { mutableStateOf(item.unit.orEmpty()) }
     var note by rememberSaveable { mutableStateOf(item.note.orEmpty()) }
     var showMetadata by rememberSaveable { mutableStateOf(false) }
+    var resetBuiltin by rememberSaveable { mutableStateOf(false) }
+    var renamedCategory by rememberSaveable { mutableStateOf<String?>(null) }
     var showCategories by rememberSaveable { mutableStateOf(false) }
     var categoryQuery by rememberSaveable { mutableStateOf("") }
     var categoryError by rememberSaveable { mutableStateOf(false) }
@@ -114,7 +121,16 @@ internal fun ShoppingItemEditor(
     var showAliases by rememberSaveable { mutableStateOf(false) }
     var aliasQuery by rememberSaveable { mutableStateOf("") }
     var catalogDraftName by rememberSaveable { mutableStateOf(item.displayName) }
+    var originalName by rememberSaveable { mutableStateOf(item.displayName) }
+    LaunchedEffect(item.displayName) {
+        if (name == originalName) name = item.displayName
+        if (catalogDraftName == originalName) catalogDraftName = item.displayName
+        originalName = item.displayName
+    }
     var addedAliases by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var confirmedAliases by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var sharedAlias by remember { mutableStateOf<String?>(null) }
+    var saveAfterConfirmation by remember { mutableStateOf(false) }
     var removedAliases by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var aliasErrorName by rememberSaveable { mutableStateOf<String?>(null) }
     var aliasErrorType by rememberSaveable { mutableStateOf<AliasProblem?>(null) }
@@ -128,22 +144,24 @@ internal fun ShoppingItemEditor(
     val duplicate = state.duplicate
     val enabled = !state.saving
     fun productFor(value: String): String? =
-        if (itemNameKey(value) == itemNameKey(item.displayName)) item.productId else catalog?.resolve(value)
+        if (resetBuiltin || catalog?.family == true || itemNameKey(value) == itemNameKey(item.displayName)) item.productId
+        else catalog?.resolve(value)
 
     val productId = productFor(name)
     val sameDraft = productId == productFor(catalogDraftName) &&
         (productId != null || itemNameKey(name) == itemNameKey(catalogDraftName))
-    val promotion = if (productId == item.productId && itemNameKey(name) != itemNameKey(item.displayName)) {
+    val promotion = if (!resetBuiltin && productId == item.productId && itemNameKey(name) != itemNameKey(item.displayName)) {
         catalog?.aliasPromotion(productId, name)
     } else null
     val defaultCategory = if (productId == item.productId) item.categoryId else catalog?.categoryId(productId)
     val draftCategoryId = selectedCategoryId.takeIf { sameDraft }
     val draftNewCategory = newCategory.takeIf { sameDraft }
     val categoryChoice = draftNewCategory?.let(CategoryChoice::New) ?: draftCategoryId?.let(CategoryChoice::Existing)
-    val categoryLabel = draftNewCategory ?: catalog?.category(draftCategoryId ?: defaultCategory ?: OTHER_CATEGORY)?.label
+    val categoryLabel = renamedCategory ?: draftNewCategory ?: catalog?.category(draftCategoryId ?: defaultCategory ?: OTHER_CATEGORY)?.label
         ?: stringResource(R.string.other_category)
     val edits = CatalogEdits(categoryChoice, addedAliases.takeIf { sameDraft }.orEmpty(),
-        removedAliases.takeIf { sameDraft }.orEmpty().toSet())
+        removedAliases.takeIf { sameDraft }.orEmpty().toSet(), renamedCategory, resetBuiltin,
+        confirmedAliases.takeIf { sameDraft }.orEmpty().toSet())
     val draftAliasQuery = aliasQuery.takeIf { sameDraft }.orEmpty()
     val hasChanges = name != item.displayName || quantity != item.quantity.orEmpty() ||
         unit != item.unit.orEmpty() || note != item.note.orEmpty() || edits != CatalogEdits() ||
@@ -154,7 +172,10 @@ internal fun ShoppingItemEditor(
         catalogDraftName = name
         selectedCategoryId = null
         newCategory = null
+        renamedCategory = null
+        resetBuiltin = false
         addedAliases = emptyList()
+        confirmedAliases = emptyList()
         removedAliases = emptyList()
         aliasQuery = ""
     }
@@ -173,7 +194,7 @@ internal fun ShoppingItemEditor(
     fun Modifier.editorInput(input: EditorInput): Modifier =
         testTag("editor-${input.name}").onFocusChanged { inputFocusChanged(input, it.isFocused) }
 
-    fun aliasesWithInput(): List<String>? {
+    fun aliasesWithInput(saving: Boolean): List<String>? {
         val alias = cleanItemName(draftAliasQuery)
         if (alias.isEmpty()) return edits.addedAliases
         val snapshot = catalog ?: return null
@@ -183,6 +204,11 @@ internal fun ShoppingItemEditor(
             AliasValidation.Existing -> edits.addedAliases
             AliasValidation.New -> edits.addedAliases + alias
             is AliasValidation.Invalid -> {
+                if (validation.problem == AliasProblem.SHARED) {
+                    sharedAlias = alias
+                    saveAfterConfirmation = saving
+                    return null
+                }
                 aliasErrorName = alias
                 aliasErrorType = validation.problem
                 showAliases = true
@@ -192,9 +218,7 @@ internal fun ShoppingItemEditor(
         }
     }
 
-    fun addAliasToDraft() {
-        if (!enabled) return
-        val aliases = aliasesWithInput() ?: return
+    fun stageAliases(aliases: List<String>) {
         val aliasAdded = aliases.size > edits.addedAliases.size
         retargetDraft()
         addedAliases = aliases
@@ -202,6 +226,12 @@ internal fun ShoppingItemEditor(
         aliasErrorName = null
         reveal = EditorReveal(EditorSection.Aliases, showEnd = aliasAdded)
         onChange()
+    }
+
+    fun addAliasToDraft() {
+        if (!enabled) return
+        val aliases = aliasesWithInput(saving = false) ?: return
+        stageAliases(aliases)
     }
 
     fun clearCategorySearch() {
@@ -212,6 +242,11 @@ internal fun ShoppingItemEditor(
 
     LaunchedEffect(state.invalidAlias) {
         val invalid = state.invalidAlias ?: return@LaunchedEffect
+        if (invalid.problem == AliasProblem.SHARED) {
+            sharedAlias = invalid.name
+            saveAfterConfirmation = true
+            return@LaunchedEffect
+        }
         if (cleanItemName(draftAliasQuery).isEmpty()) {
             val key = itemNameKey(invalid.name)
             retargetDraft()
@@ -289,6 +324,7 @@ internal fun ShoppingItemEditor(
                                         value = name,
                                         onValueChange = {
                                             if (enabled) {
+                                                resetBuiltin = false
                                                 name = it
                                                 aliasErrorName = null
                                                 onChange()
@@ -321,7 +357,7 @@ internal fun ShoppingItemEditor(
                                     }
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            QuantityAndUnitFields { fieldWidth ->
                                 OutlinedTextField(
                                     value = quantity,
                                     onValueChange = {
@@ -330,7 +366,7 @@ internal fun ShoppingItemEditor(
                                             onChange()
                                         }
                                     },
-                                    modifier = Modifier.weight(1f).editorInput(EditorInput.Quantity),
+                                    modifier = Modifier.width(fieldWidth).editorInput(EditorInput.Quantity),
                                     label = { Text(stringResource(R.string.item_quantity)) },
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(
@@ -346,7 +382,7 @@ internal fun ShoppingItemEditor(
                                             onChange()
                                         }
                                     },
-                                    modifier = Modifier.weight(1f).editorInput(EditorInput.Unit),
+                                    modifier = Modifier.width(fieldWidth).editorInput(EditorInput.Unit),
                                     label = { Text(stringResource(R.string.item_unit)) },
                                     trailingIcon = {
                                         MeasureUnitMenu(unit, enabled, compact = true) {
@@ -384,6 +420,20 @@ internal fun ShoppingItemEditor(
                                         modifier = Modifier.padding(end = 4.dp),
                                     )
                                     ShoppingListIcon(if (showCategories) ListIcon.Up else ListIcon.Down)
+                                }
+                                if (!ingredient && catalog.family && !resetBuiltin && catalog.builtinLabel(item.productId) != null &&
+                                    item.productId?.let { catalog.preference(it) }?.let {
+                                        it.preferredName != null || it.categoryId != null
+                                    } == true) {
+                                    TextButton(enabled = enabled, onClick = {
+                                        resetBuiltin = true
+                                        name = requireNotNull(catalog.builtinLabel(item.productId))
+                                        selectedCategoryId = catalog.builtinCategory(item.productId)
+                                        newCategory = null
+                                        renamedCategory = null
+                                        catalogDraftName = name
+                                        clearCategorySearch()
+                                    }) { Text(stringResource(R.string.reset_builtin_product)) }
                                 }
                                 if (showCategories) {
                                     val label = cleanItemName(categoryQuery)
@@ -437,10 +487,23 @@ internal fun ShoppingItemEditor(
                                                     color = MaterialTheme.colorScheme.error,
                                                 )
                                             }
+                                            val currentCategory = draftCategoryId ?: defaultCategory
+                                            if (canCreate && !ingredient && catalog.isUserCategory(currentCategory)) {
+                                                TextButton(enabled = enabled, onClick = {
+                                                    retargetDraft()
+                                                    selectedCategoryId = currentCategory
+                                                    newCategory = null
+                                                    renamedCategory = label
+                                                    showCategories = false
+                                                    clearCategorySearch()
+                                                }) { Text(stringResource(R.string.rename_user_category, label)) }
+                                            }
                                             if (canCreate) {
                                                 TextButton(
                                                     onClick = {
                                                         retargetDraft()
+                                                        resetBuiltin = false
+                                                        renamedCategory = null
                                                         newCategory = label
                                                         selectedCategoryId = null
                                                         showCategories = false
@@ -460,6 +523,8 @@ internal fun ShoppingItemEditor(
                                                 onClick = if (!enabled) null else {
                                                     {
                                                         retargetDraft()
+                                                        resetBuiltin = false
+                                                        renamedCategory = null
                                                         selectedCategoryId = category.id
                                                         newCategory = null
                                                         showCategories = false
@@ -510,14 +575,16 @@ internal fun ShoppingItemEditor(
                                                 onClick = if (!enabled) null else {
                                                     {
                                                         addedAliases = addedAliases - alias
+                                                        confirmedAliases = confirmedAliases - key
                                                         aliasErrorName = null
                                                         onChange()
                                                     }
                                                 }))
                                         }
                                     }.distinctBy(SuggestionChip::key)
-                                    val errorName = state.invalidAlias?.name ?: aliasErrorName
-                                    val errorType = state.invalidAlias?.problem ?: aliasErrorType
+                                    val invalid = state.invalidAlias?.takeUnless { it.problem == AliasProblem.SHARED }
+                                    val errorName = invalid?.name ?: aliasErrorName
+                                    val errorType = invalid?.problem ?: aliasErrorType
                                     EditorRevealSection(
                                         request?.takeIf { it.section == EditorSection.Aliases },
                                         viewportHeight,
@@ -627,7 +694,7 @@ internal fun ShoppingItemEditor(
                                         showCategories = true
                                         reveal = EditorReveal(EditorSection.Categories, validation = true)
                                     } else {
-                                        aliasesWithInput()?.let { aliases ->
+                                        aliasesWithInput(saving = true)?.let { aliases ->
                                             onSave(name, quantity, unit, note, edits.copy(addedAliases = aliases))
                                         }
                                     }
@@ -644,6 +711,37 @@ internal fun ShoppingItemEditor(
             }
         }
     }
+    sharedAlias?.let { alias ->
+        val owners = catalog?.inputOwners(alias).orEmpty().filterNot { it == productId }
+            .mapNotNull { catalog?.inputLabel(it) }
+        fun cancel() {
+            sharedAlias = null
+            if (state.invalidAlias?.problem == AliasProblem.SHARED) onChange()
+        }
+        AlertDialog(
+            onDismissRequest = ::cancel,
+            title = { Text(stringResource(R.string.alias_shared_title)) },
+            text = {
+                Text(stringResource(R.string.alias_shared_message, alias, owners.joinToString(", "), name))
+            },
+            dismissButton = { TextButton(onClick = ::cancel) { Text(stringResource(R.string.cancel)) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    sharedAlias = null
+                    val key = itemNameKey(alias)
+                    val aliases = (edits.addedAliases + alias).distinctBy(::itemNameKey)
+                    val confirmed = edits.confirmedSharedAliases + key
+                    stageAliases(aliases)
+                    confirmedAliases = confirmed.toList()
+                    if (saveAfterConfirmation) {
+                        onSave(name, quantity, unit, note, edits.copy(
+                            addedAliases = aliases, confirmedSharedAliases = confirmed,
+                        ))
+                    }
+                }) { Text(stringResource(R.string.alias_shared_confirm)) }
+            },
+        )
+    }
     state.catalogDeletion?.let { deletion ->
         AlertDialog(
             onDismissRequest = onCancelCatalogDeletion,
@@ -653,7 +751,9 @@ internal fun ShoppingItemEditor(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    if (deletion.affectedSets.isEmpty()) {
+                    if (deletion.family) {
+                        Text(stringResource(R.string.family_catalog_delete_blocked))
+                    } else if (deletion.affectedSets.isEmpty()) {
                         if (deletion.hasActive) Text(stringResource(R.string.delete_catalog_active))
                         if (deletion.hasPurchased) Text(stringResource(R.string.delete_catalog_purchased))
                         Text(stringResource(R.string.delete_catalog_knowledge))
@@ -662,19 +762,45 @@ internal fun ShoppingItemEditor(
             },
             dismissButton = {
                 TextButton(onClick = onCancelCatalogDeletion) {
-                    Text(stringResource(if (deletion.affectedSets.isEmpty()) R.string.cancel else R.string.done_appearance))
+                    Text(stringResource(if (!deletion.family && deletion.affectedSets.isEmpty()) R.string.cancel else R.string.done_appearance))
                 }
             },
             confirmButton = {
-                if (deletion.affectedSets.isEmpty()) TextButton(
+                if (!deletion.family && deletion.affectedSets.isEmpty()) TextButton(
                     onClick = onConfirmCatalogDeletion,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) { Text(stringResource(R.string.delete_confirm)) }
-                else if (onOpenDependentSets != null) TextButton(onClick = onOpenDependentSets) {
+                else if (!deletion.family && onOpenDependentSets != null) TextButton(onClick = onOpenDependentSets) {
                     Text(stringResource(R.string.product_sets))
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun QuantityAndUnitFields(content: @Composable (Dp) -> Unit) {
+    val measure = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val style = MaterialTheme.typography.bodyLarge
+    val quantity = stringResource(R.string.item_quantity)
+    val unit = stringResource(R.string.item_unit)
+    val gap = 8.dp
+    val minimum = with(density) {
+        val quantityWidth = measure.measure(quantity, style, maxLines = 1).size.width.toDp()
+        val unitWidth = measure.measure(unit, style, maxLines = 1).size.width.toDp()
+        // Поля равной ширины, отступы текста и область кнопки выбора единицы.
+        maxOf(quantityWidth, unitWidth + 48.dp) + 36.dp
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val width = if (maxWidth >= minimum * 2 + gap) {
+            with(density) { ((constraints.maxWidth - gap.roundToPx()) / 2).toDp() }
+        } else maxWidth
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) { content(width) }
     }
 }
 

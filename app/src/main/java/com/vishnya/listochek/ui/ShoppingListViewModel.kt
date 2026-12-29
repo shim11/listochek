@@ -184,12 +184,22 @@ internal class ShoppingListViewModel(
     val notice = mutableNotice.asStateFlow()
 
     init {
+        viewModelScope.launch {
+            items.collect { rows ->
+                val state = mutableEditor.value ?: return@collect
+                val row = rows?.firstOrNull { it.id == state.item.id } ?: return@collect
+                if (row.displayName != state.item.displayName) {
+                    mutableEditor.value = state.copy(item = state.item.copy(displayName = row.displayName))
+                }
+            }
+        }
         if (sync != null) viewModelScope.launch {
             sync.skipped.collect { conflict ->
                 val undo = mutableNotice.value?.takeIf { it.actionLabel == R.string.undo }
                 val message = when (conflict) {
                     SyncConflict.SkippedRows -> R.string.sync_conflict
                     SyncConflict.DeletedEdit -> R.string.edit_deleted
+                    SyncConflict.RenameRejected -> R.string.sync_rename_rejected
                 }
                 mutableNotice.value = ShoppingListNotice(
                     message, actionLabel = undo?.actionLabel, action = undo?.action,
@@ -608,7 +618,7 @@ internal class ShoppingListViewModel(
             is PurchaseGroupResult.Conflict -> {
                 preview.source?.let(::restoreDraft)
                 val message = when (result.aliasProblem) {
-                    AliasProblem.CONFLICT -> R.string.input_alias_conflict
+                    AliasProblem.CONFLICT, AliasProblem.SHARED -> R.string.input_alias_conflict
                     AliasProblem.DUPLICATE -> R.string.input_alias_duplicate
                     null -> R.string.input_catalog_changed
                 }
@@ -675,7 +685,8 @@ internal class ShoppingListViewModel(
     }
 
     fun openEditor(item: ShoppingItem) {
-        mutableEditor.value = ShoppingItemEditorState(item)
+        val current = items.value?.firstOrNull { it.id == item.id } ?: item
+        mutableEditor.value = ShoppingItemEditorState(current)
     }
 
     fun closeEditor() {
@@ -695,7 +706,10 @@ internal class ShoppingListViewModel(
                     mutableEditor.value = current.copy(duplicate = result.item, saveFailed = false)
                 }
                 is ItemWriteResult.InvalidAlias -> mutableEditor.value = current.copy(invalidAlias = result)
-                is ItemWriteResult.Saved -> mutableEditor.value = null
+                is ItemWriteResult.Saved -> {
+                    mutableEditor.value = null
+                    if (result.renameRejected) mutableNotice.value = ShoppingListNotice(R.string.sync_rename_rejected)
+                }
                 ItemWriteResult.Missing -> {
                     mutableEditor.value = null
                     mutableNotice.value = ShoppingListNotice(R.string.edit_deleted)

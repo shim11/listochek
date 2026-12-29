@@ -4,7 +4,7 @@
   "main": "lib/index.js",
   "engines": { "node": "22" },
   "scripts": {
-    "build": "tsc",
+    "build": "node copy-catalog.cjs && tsc",
     "test": "node --test test/family.test.cjs"
   },
   "dependencies": {

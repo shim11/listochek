@@ -975,6 +975,28 @@ class ShoppingListScreenTest {
     }
 
     @Test
+    fun familyAliasRequiresConfirmationOnAddAndSave(): Unit = withList(2, familyCatalog = true) { repository, items ->
+        val alias = "Наш перекус"
+        val second = items.last()
+        openAliases(second)
+        focusField("Другое название")
+        setEditable(alias, "Другое название")
+        clickVisible(description = "Добавить название")
+        bounds(text = "Общий синоним")
+        clickVisible(text = "Отмена")
+        assertEquals(items.first().productId, repository.catalog().resolve(alias))
+        clickVisible(text = "Сохранить")
+        bounds(text = "Общий синоним")
+        clickVisible(text = "Связать")
+        ui.waitForIdle(250, 4_000)
+        waitUntil("Редактор должен закрыться") { !exists(text = "Сохранить") }
+        val updated = kotlinx.coroutines.withTimeout(10_000) {
+            repository.observeCatalog().first { it.inputOwners(alias).size == 2 }
+        }
+        assertEquals(items.map { it.productId }.toSet(), updated.inputOwners(alias).toSet())
+    }
+
+    @Test
     fun plusStagesAliasAndAddingItAgainIsIdempotent(): Unit = withList(1) { repository, items ->
         val item = items.single()
         openAliases(item)
@@ -1177,6 +1199,42 @@ class ShoppingListScreenTest {
         focusField("Название", scrollForward = false)
         assertFocusedEditorFieldAboveKeyboard("Название")
         assertEditorActionsAboveKeyboard()
+    }
+
+    @Test
+    fun editorQuantityAndUnitLabelsFitAtCurrentFontScale(): Unit = withList(1) { _, items ->
+        openEditor(items.single())
+        val quantity = bounds(text = "Кол-во")
+        val unit = bounds(text = "Единица")
+        val scale = context.resources.configuration.fontScale
+        if (scale >= 1.8f) assertTrue(unit.top > quantity.bottom)
+        if (scale == 1f && context.resources.configuration.screenWidthDp >= 390) {
+            assertEquals(quantity.top, unit.top)
+        }
+        val unitField = Rect().also(requireNotNull(editable("Единица"))::getBoundsInScreen)
+        assertTrue(unitField.height() >= 48 * context.resources.displayMetrics.density)
+        assertTrue(unit.height() <= unitField.height())
+        assertTrue(editable("Кол-во") != null && editable("Единица") != null)
+    }
+
+    @Test
+    fun openEditorFollowsCorrectedNameAndKeepsUnsavedNote(): Unit = withList(1, familyCatalog = true) { repo, items ->
+        val item = items.single()
+        openEditor(item)
+        setEditable("свежее", "Примечание")
+        val name = "Обновлённое название"
+        repo.database.withTransaction {
+            val id = item.productId!!
+            repo.database.userCatalogDao().renameProduct(id, name)
+            repo.database.userCatalogDao().save(repo.catalog().preference(id).copy(preferredName = name))
+            repo.repairFamilyNames()
+        }
+        waitUntil("Имя обновилось в открытом редакторе") { editable("Название")?.text?.toString() == name }
+        assertEquals("свежее", editable("Примечание")?.text?.toString())
+        clickVisible(text = "Сохранить")
+        val saved = repo.awaitItems("сохранение примечания") { it.single().note == "свежее" }.single()
+        assertEquals(item.productId, saved.productId)
+        assertEquals(name, saved.displayName)
     }
 
     @Test
@@ -2149,6 +2207,7 @@ class ShoppingListScreenTest {
         purchasedCount: Int = 0,
         voiceSource: SpeechSource? = null,
         familyProvider: AuthProvider? = null,
+        familyCatalog: Boolean = false,
         test: suspend (ShoppingListRepository, List<ShoppingItem>) -> T,
     ): T = runBlocking {
         val name = databaseName ?: "test-ui-${UUID.randomUUID()}.db"
@@ -2161,6 +2220,15 @@ class ShoppingListScreenTest {
                 (repository.addItem("Товар ${index.toString().padStart(2, '0')}") as ItemWriteResult.Saved).item
             }.reversed()
             for (item in items.takeLast(purchasedCount)) assertTrue(repository.setPurchased(item.id, true))
+            if (familyCatalog) {
+                val profile = com.vishnya.listochek.data.sync.Profile("uid", "family", "member", UUID.randomUUID().toString(),
+                    ready = true, catalogCursor = 0)
+                database.syncStore().insert(profile)
+                database.syncScope = { profile.scope }
+                val first = items.first()
+                repository.editItem(first.id, first.displayName, "", "", "",
+                    CatalogEdits(addedAliases = listOf("Наш перекус")))
+            }
             ui.serviceInfo = ui.serviceInfo.apply {
                 flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
             }

@@ -51,6 +51,7 @@ internal fun PurchaseAddition.exactMatch(
     if (sourceSet?.id != otherSetId) return false
     // Один шаблон может содержать один товар с двумя разными требованиями.
     if (sourceSet != null && otherIngredientId != null && sourceSet.ingredientId != otherIngredientId) return false
+    if (productId != null && otherId != null && productId != otherId) return false
     if (sourceSet != null && productId != null && otherId != null) return productId == otherId
     if (purchaseNameKey(name) == purchaseNameKey(otherName)) return true
     if (productId == null || productId != otherId) return false

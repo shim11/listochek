@@ -136,6 +136,72 @@ class SmartCatalogTest {
     }
 
     @Test
+    fun sharedAliasIsRecheckedWhenAnotherMemberAddsItBeforeSave() = inDatabase { database, repository ->
+        val first = (repository.addItem("Масло первое") as ItemWriteResult.Saved).item
+        val second = (repository.addItem("Масло второе") as ItemWriteResult.Saved).item
+        val profile = com.vishnya.listochek.data.sync.Profile("uid", "family", "member", UUID.randomUUID().toString(),
+            ready = true, catalogCursor = 0)
+        database.syncStore().insert(profile)
+        database.syncScope = { profile.scope }
+        val alias = "Наш перекус"
+        val draft = CatalogEdits(addedAliases = listOf(alias))
+        assertNull(repository.catalog().resolve(alias))
+        repository.editItem(first.id, first.displayName, "", "", "", draft)
+        assertEquals(ItemWriteResult.InvalidAlias(alias, AliasProblem.SHARED),
+            repository.editItem(second.id, second.displayName, "", "", "", draft))
+        assertEquals(first.productId, repository.catalog().resolve(alias))
+        val confirmed = draft.copy(confirmedSharedAliases = setOf("наш перекус"))
+        assertTrue(repository.editItem(second.id, second.displayName, "", "", "", confirmed) is ItemWriteResult.Saved)
+        assertNull(repository.catalog().resolve(alias))
+        assertEquals(setOf(first.productId, second.productId), repository.catalog().inputOwners(alias).toSet())
+        repository.editItem(second.id, second.displayName, "", "", "",
+            CatalogEdits(removedAliases = setOf("наш перекус")))
+        assertEquals(first.productId, repository.catalog().resolve(alias))
+    }
+
+    @Test
+    fun occupiedFamilyNamePreservesProductAndSavesIndependentFields() = inDatabase { db, repo ->
+        val first = repo.addSaved("Чай из сада")
+        val other = repo.addSaved("Чай с жасмином")
+        val profile = com.vishnya.listochek.data.sync.Profile("uid", "family", "member", UUID.randomUUID().toString(),
+            ready = true, catalogCursor = 0)
+        db.syncStore().insert(profile)
+        db.syncScope = { profile.scope }
+        val saved = repo.editItem(first.id, other.displayName, "3", "шт.", "свежий") as ItemWriteResult.Saved
+        assertTrue(saved.renameRejected)
+        assertEquals(first.productId, saved.item.productId)
+        assertEquals(first.displayName, saved.item.displayName)
+        assertEquals(other.productId, repo.catalog().resolve(other.displayName))
+        val fields = org.json.JSONObject(db.syncStore().queue().single().payload).getJSONObject("fields")
+        assertEquals("3", fields.getString("quantity"))
+        assertEquals("свежий", fields.getString("note"))
+        assertFalse(fields.has("name"))
+    }
+
+    @Test
+    fun offlineRenameKeepsSharedAliasAndPrimaryNamePriority() = inDatabase { database, repository ->
+        val first = repository.addSaved("Тестовый творог")
+        val second = repository.addSaved("Домашний сыр")
+        val profile = com.vishnya.listochek.data.sync.Profile("uid", "family", "member", UUID.randomUUID().toString(),
+            ready = true, catalogCursor = 0)
+        database.syncStore().insert(profile)
+        database.syncScope = { profile.scope }
+        val old = first.displayName
+        val key = itemNameKey(old)
+        val dao = database.userCatalogDao()
+        dao.insert(com.vishnya.listochek.data.local.UserAlias(key, second.productId!!, old))
+        assertEquals(listOf(first.productId), repository.catalog().inputOwners(old))
+        val item = (repository.editItem(first.id, "Творог контрольный", "", "", "") as ItemWriteResult.Saved).item
+        assertEquals(first.productId, item.productId)
+        repository.editItem(item.id, "  ТВОРОГ   контрольный ", "", "", "")
+        val catalog = ShoppingListRepository(database).catalog()
+        assertEquals(setOf(first.productId, second.productId), catalog.inputOwners(old).toSet())
+        assertEquals(listOf(old), catalog.aliases(first.productId).map { it.name })
+        assertEquals(second.productId, dao.aliases().single().productId)
+        assertEquals(2, dao.products().size)
+    }
+
+    @Test
     fun saveRechecksAliasesAgainstLatestCatalogAndTreatsSameProductAliasAsIdempotent() = inDatabase { database, repository ->
         val cottage = repository.addSaved("Котедж")
         val milk = repository.addSaved("Молоко")

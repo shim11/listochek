@@ -3,6 +3,8 @@ import { getApp } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 
+import { catalogExchange, validateCatalog } from "./catalog";
+
 const maxItems = 200;
 const maxSnapshotBytes = 900 * 1024;
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -154,7 +156,9 @@ export const familySync = onCall({
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Sign in required");
   if (uid.includes("/") || uid === "." || uid === ".." || request.rawRequest.rawBody.length > 256*1024) invalid();
-  const ops = validate(request.data);
+  const catalog = request.data?.protocol === 3;
+  const ops = catalog ? [] : validate(request.data);
+  if (catalog) validateCatalog(request.data);
   const {familyId, membershipId, protocol, clientId, sequence} = request.data;
   const sequenced = protocol === 2;
   const {recover, ...batch} = request.data;
@@ -163,13 +167,13 @@ export const familySync = onCall({
   const db = getFirestore();
   const demo = process.env.FUNCTIONS_EMULATOR === "true" &&
     getApp().options.projectId === "demo-listochek" && process.env.LISTOCHEK_TEST_PILOT !== "true";
-  if (!demo && (protocol !== 2 || request.auth?.token.firebase.sign_in_provider !== "google.com"))
+  if (!demo && ((!catalog && protocol !== 2) || request.auth?.token.firebase.sign_in_provider !== "google.com"))
     throw new HttpsError("permission-denied", "Pilot access required");
   const family = db.doc("families/" + familyId);
   const state = family.collection("sync").doc("list");
-  const quota = db.collection("syncQuotas").doc(uid);
+  const quota = db.collection(catalog ? "catalogQuotas" : "syncQuotas").doc(uid);
   const diagnostic = process.env.FUNCTIONS_EMULATOR === "true";
-  const trace = diagnostic ? createHash("sha256").update(ops[0].operationId).digest("hex").slice(0, 12) : "";
+  const trace = diagnostic ? createHash("sha256").update(ops[0]?.operationId ?? clientId).digest("hex").slice(0, 12) : "";
   const started = Date.now();
   if (diagnostic) console.info("ListochekSync event=start op=" + trace + " atMs=" + started);
   let attemptsCount = 0;
@@ -194,8 +198,15 @@ export const familySync = onCall({
       if (demo) charge();
       return null;
     }
+    if (catalog) {
+      const reply = await catalogExchange(tx, family, uid, request.data, batchHash);
+      charge();
+      return reply;
+    }
     const meta = await tx.get(state);
     if (meta.exists && (meta.get("protocol") !== 1 || meta.get("initialized") !== true)) invalid();
+    const catalogRevision = meta.exists ? meta.get("catalogRevision") ?? 0 :
+      (await tx.get(family.collection("sync").doc("catalog"))).get("catalogRevision") ?? 0;
     // A client advances only after committing the previous reply locally.
     const checkpoint = sequenced ? await tx.get(family.collection("clients").doc(clientId)) : null;
     const previous = checkpoint?.get("sequence") ?? 0;
@@ -215,7 +226,7 @@ export const familySync = onCall({
     let eventRevision = meta.get("eventRevision") ?? 0;
     const ordered = () => [...rows.values()].sort((a,b) => a.order-b.order || a.id.localeCompare(b.id));
     const response = (revision: number, acknowledgements: unknown[]) =>
-      ({protocol, revision, eventRevision, acknowledgements, items:ordered()});
+      ({protocol, revision, eventRevision, catalogRevision, acknowledgements, items:ordered()});
     if (sequenced && sequence === previous) {
       if (checkpoint!.get("hash") !== batchHash) invalid();
       charge();
@@ -392,7 +403,7 @@ export const familySync = onCall({
       const snapshot = JSON.stringify(ordered());
       if (Buffer.byteLength(snapshot) > maxSnapshotBytes) capacity();
       if (checkpoint) tx.set(checkpoint.ref, {uid, membershipId, sequence, hash:batchHash, acknowledgements});
-      tx.set(state, {protocol:1, initialized:true, revision, eventRevision, snapshot, updatedAt:FieldValue.serverTimestamp()});
+      tx.set(state, {protocol:1, initialized:true, revision, eventRevision, catalogRevision, snapshot, updatedAt:FieldValue.serverTimestamp()}, {merge:true});
       for (const key of changed) {
         const ref = family.collection("items").doc(key);
         const row = rows.get(key);
