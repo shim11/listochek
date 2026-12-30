@@ -9,6 +9,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SpeechSessionTest {
+    @Test fun servicePermissionEndsDictationWithoutRetryOrLeakingSpeech() = runBlocking {
+        val source = FakeSpeech()
+        val drafts = mutableListOf<SpeechDraft>()
+        val logs = mutableListOf<String>()
+        val session = SpeechSession(source, this, drafts::add, log = logs::add)
+        val service = SpeechService("org.example.recognizer", "Распознаватель")
+        session.start(VoiceOptions(), true)
+        val attempt = source.attempts.single()
+        attempt.events.ready()
+        attempt.events.segment("Молоко")
+        attempt.events.partial("Хлеб")
+        attempt.events.error(SpeechProblem.ServicePermission, service)
+        attempt.events.error(SpeechProblem.ServicePermission)
+        assertTrue(attempt.closed)
+        assertFalse(session.state.value.active)
+        assertFalse(session.state.value.phase.acceptsSpeech)
+        assertEquals(service, session.state.value.service)
+        assertEquals("Молоко\nХлеб", drafts.single().text)
+        assertFalse(logs.any { "Молоко" in it || "Хлеб" in it })
+        session.clearProblem()
+        assertEquals(SpeechState(), session.state.value)
+        assertEquals(1, source.attempts.size)
+        session.start(VoiceOptions(), false)
+        assertEquals(2, source.attempts.size)
+        session.interrupt()
+    }
+
     @Test fun finalCallbackIsAcceptedOnceAndLateCallbacksCannotAffectNewAttempt() = runBlocking {
         val source = FakeSpeech()
         val drafts = mutableListOf<SpeechDraft>()

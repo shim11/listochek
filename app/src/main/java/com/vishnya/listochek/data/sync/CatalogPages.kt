@@ -22,6 +22,7 @@ internal class CatalogPages(private val repository: ShoppingListRepository) {
         val pages = reply.getJSONArray("pages").objects()
         check(pages.isNotEmpty() || cursor == revision)
         val redirects = mutableMapOf<String, String>()
+        val deleted = mutableSetOf<String>()
         val head = store.head()?.takeIf { it.acceptedRevision > 0 }
         var rejected = false
         for (page in pages) {
@@ -31,9 +32,9 @@ internal class CatalogPages(private val repository: ShoppingListRepository) {
                 val requested = JSONObject(head.payload).getJSONArray("changes").objects()
                 rejected = requested.filter { it.getString("kind") == "product" }.any { change ->
                     val id = change.getString("id")
-                    val result = events.single { it.getString("kind") == "product" &&
+                    val result = events.first { it.getString("kind") in listOf("product", "delete") &&
                         it.optString("from", it.getString("id")) == id }
-                    !result.has("from") && result.getString("name") != change.getString("name")
+                    !result.has("from") && result.optString("name") != change.getString("name")
                 }
                 check(store.finishCatalog(head.operationId) == 1)
             }
@@ -47,6 +48,7 @@ internal class CatalogPages(private val repository: ShoppingListRepository) {
                     if (event.getString("kind") == "category") mergeCategory(source, id)
                     else mergeProduct(source, id)
                 }
+                if (event.getString("kind") == "delete") deleted += id
                 applyChange(event)
             }
         }
@@ -57,8 +59,23 @@ internal class CatalogPages(private val repository: ShoppingListRepository) {
             check(pending.scope == profile.scope && !pending.awaitingAck)
             val operation = JSONObject(pending.payload)
             if (redirects.isNotEmpty()) rewrite(operation, redirects)
+            if (pending.isSets) {
+                if (operation.toString() != pending.payload) store.update(pending.copy(payload = operation.toString()))
+                continue
+            }
             if (pending.isCatalog) {
                 beforeNextCatalog = false
+                if (deleted.isNotEmpty()) {
+                    val remaining = operation.getJSONArray("changes").objects().filterNot {
+                        it.getString("id") in deleted
+                    }
+                    if (remaining.isEmpty()) {
+                        check(store.finishCatalog(pending.operationId) == 1)
+                        continue
+                    }
+                    operation.put("changes", org.json.JSONArray(remaining))
+                    for (id in deleted) operation.optJSONObject("previousNames")?.remove(id)
+                }
                 if (!operation.getBoolean("initial")) {
                     for (change in operation.getJSONArray("changes").objects()) applyChange(change)
                 }
@@ -76,6 +93,13 @@ internal class CatalogPages(private val repository: ShoppingListRepository) {
     private suspend fun applyChange(change: JSONObject) {
         val id = change.getString("id")
         when (change.getString("kind")) {
+            "delete" -> {
+                dao.deleteAliases(id)
+                dao.deletePreference(id)
+                dao.deleteProduct(id)
+                db.voiceCorrectionDao().deleteForProduct(id)
+                store.share(id)
+            }
             "category" -> {
                 val name = change.getString("name")
                 val key = itemNameKey(name)
@@ -162,6 +186,9 @@ internal class CatalogPages(private val repository: ShoppingListRepository) {
                 replace(change, "id")
                 replace(change, "category")
             }
+        } else if (operation.getString("type") == "sets") {
+            val change = operation.getJSONObject("change")
+            for (row in change.optJSONArray("items")?.objects().orEmpty()) replace(row, "productId")
         } else {
             for (row in operation.listRows()) {
                 replace(row, "productId")

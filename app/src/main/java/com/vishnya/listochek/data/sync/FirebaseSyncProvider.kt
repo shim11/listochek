@@ -66,6 +66,29 @@ internal class FirebaseSyncProvider(
         return JSONObject(reply.data as Map<*, *>)
     }
 
+    override suspend fun sets(profile: Profile, operation: JSONObject?): JSONObject? {
+        val scope = profile.scope
+        checkAccount(scope)
+        val request = mutableMapOf<String, Any>(
+            "protocol" to 4, "clientId" to profile.importId,
+            "familyId" to scope.familyId, "membershipId" to scope.membershipId,
+        )
+        if (operation != null) {
+            request["sequence"] = profile.setSequence + 1
+            request["operationId"] = operation.getString("operationId")
+            request["change"] = requireNotNull(encode(operation.getJSONObject("change")))
+        }
+        val reply = try {
+            functions.getHttpsCallable("familySync").withTimeout(35, TimeUnit.SECONDS)
+                .call(request).awaitResult()
+        } catch (failure: Rejected) {
+            if (profile.setCursor < 0 && failure.message == "INVALID_ARGUMENT") return null
+            throw failure
+        }
+        checkAccount(scope)
+        return JSONObject(reply.data as Map<*, *>)
+    }
+
     override fun validateImport(operation: JSONObject) {
         val rows = operation.getJSONArray("items")
         if (rows.length() > 200 || operation.toString().toByteArray().size > 256 * 1024 - 1024)
@@ -141,6 +164,7 @@ internal class FirebaseSyncProvider(
                             .put("revision", doc.getLong("revision"))
                             .put("eventRevision", doc.getLong("eventRevision"))
                             .put("catalogRevision", doc.getLong("catalogRevision"))
+                            .put("setRevision", doc.getLong("setRevision"))
                             .put("items", JSONArray(requireNotNull(doc.getString("snapshot"))))
                     }
                     latest = result.getOrNull()

@@ -160,6 +160,8 @@ internal class ShoppingListViewModel(
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val productSets = repository.observeProductSets()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val setNotice = repository.setNotice()
+    suspend fun consumeSetNotice() = repository.consumeSetNotice()
     private val mutableSetEditor = MutableStateFlow<ProductSetEditorState?>(null)
     val setEditor = mutableSetEditor.asStateFlow()
 
@@ -200,6 +202,13 @@ internal class ShoppingListViewModel(
                     SyncConflict.SkippedRows -> R.string.sync_conflict
                     SyncConflict.DeletedEdit -> R.string.edit_deleted
                     SyncConflict.RenameRejected -> R.string.sync_rename_rejected
+                    SyncConflict.SetDeleted -> R.string.set_removed
+                    SyncConflict.SetRename -> R.string.set_rename_rejected
+                    SyncConflict.SetNumbered -> R.string.set_numbered
+                    SyncConflict.ProductUnavailable -> R.string.set_product_unavailable
+                    SyncConflict.Devices -> R.string.family_catalog_delete_blocked
+                    SyncConflict.Purchases -> R.string.family_delete_purchases
+                    SyncConflict.Ingredients -> R.string.family_delete_ingredients
                 }
                 mutableNotice.value = ShoppingListNotice(
                     message, actionLabel = undo?.actionLabel, action = undo?.action,
@@ -240,7 +249,7 @@ internal class ShoppingListViewModel(
         write(showFailure = false, onFailure = {
             mutableSetEditor.value = state.copy(result = ProductSetSaveResult.Invalid)
         }) {
-            when (val result = repository.saveProductSet(state.draft)) {
+            when (val result = repository.saveProductSet(state.draft, state.original)) {
                 ProductSetSaveResult.Saved -> closeProductSetEditor()
                 else -> mutableSetEditor.value = state.copy(result = result)
             }
@@ -374,22 +383,17 @@ internal class ShoppingListViewModel(
         val analyzed = withContext(Dispatchers.Default) {
             val logging = diagnostics?.enabled == true
             val started = if (logging) SystemClock.elapsedRealtime() else 0L
-            if (logging) diagnostics.record("parser input=$text")
-            val trace = if (logging) diagnostics?.let { logger -> { message: String -> logger.record("parser $message") } }
-                else null
+            var ignored = 0
             val context = currentCoroutineContext()
             val matcher = PurchaseMatcher(currentCatalog, "ru-RU", speech?.options?.language, corrections,
-                currentItems.filter { !it.isPurchased && it.sourceSetId == null }.mapNotNull { it.productId }.toSet(), trace,
+                currentItems.filter { !it.isPurchased && it.sourceSetId == null }.mapNotNull { it.productId }.toSet(),
                 checkCancelled = context::ensureActive, sets = templates)
             val result = if (speech == null) VoiceRecognition(
-                matcher.analyze(text) { fragment, reason -> trace?.invoke("ignored=$fragment reason=$reason") }, text,
-            ) else matcher.recognize(speech, trace)
+                matcher.analyze(text) { _, _ -> ignored++ }, text,
+            ) else matcher.recognize(speech)
             if (logging) {
-                diagnostics.record("parser durationMs=${SystemClock.elapsedRealtime() - started} positions=" +
-                    result.rows.joinToString(" | ") { row ->
-                        "${row.name} ${row.quantity} ${row.unit} ${row.note} review=${row.needsReview}" +
-                            if (row.needsReview) " original=${row.original}" else ""
-                    })
+                diagnostics.record("parser durationMs=${SystemClock.elapsedRealtime() - started} " +
+                    "positions=${result.rows.size} ignored=$ignored")
             }
             result
         }
@@ -620,7 +624,7 @@ internal class ShoppingListViewModel(
                 val message = when (result.aliasProblem) {
                     AliasProblem.CONFLICT, AliasProblem.SHARED -> R.string.input_alias_conflict
                     AliasProblem.DUPLICATE -> R.string.input_alias_duplicate
-                    null -> R.string.input_catalog_changed
+                    null -> if (result.unavailable) R.string.set_product_unavailable else R.string.input_catalog_changed
                 }
                 mutablePreview.value = preview.copy(saving = false, error = message, conflictName = result.name)
             }
@@ -725,6 +729,26 @@ internal class ShoppingListViewModel(
             mutableEditor.value = current.copy(
                 duplicate = null, saveFailed = false, invalidAlias = null, catalogDeleteFailed = false,
             )
+        }
+    }
+
+    private val mutableFamilyDeletion = MutableStateFlow<CatalogDeletion?>(null)
+    val familyDeletion = mutableFamilyDeletion.asStateFlow()
+
+    fun requestFamilyDeletion(id: String) {
+        write { mutableFamilyDeletion.value = repository.catalogDeletion(id) }
+    }
+
+    fun closeFamilyDeletion() {
+        mutableFamilyDeletion.value = null
+    }
+
+    fun confirmFamilyDeletion() {
+        val deletion = mutableFamilyDeletion.value ?: return
+        closeFamilyDeletion()
+        write {
+            if (!repository.deleteCatalogProduct(deletion.productId))
+                mutableNotice.value = ShoppingListNotice(R.string.delete_catalog_error)
         }
     }
 

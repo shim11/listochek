@@ -1464,13 +1464,14 @@ class ShoppingListScreenTest {
     }
 
     @Test
-    fun loggedPhraseKeepsTheRawRecognitionAndSkipsOnlyTheTwoFillers(): Unit = withList(1) { repository, before ->
+    fun loggedPhraseOmitsTextAndSkipsOnlyTheTwoFillers(): Unit = withList(1) { repository, before ->
         val settings = VoiceSettings(context)
         val old = settings.values.first()
         val log = settings.diagnostics
         val phrase = "200 г орешков в килограмм помидоров 2 л молока пачку масла в упаковку яиц"
         try {
             settings.select(AdditionMode.Hybrid)
+            log.clear()
             settings.setDiagnostics(true)
             submitPhrase(phrase)
             clickVisible(text = "Добавить (5)")
@@ -1482,10 +1483,9 @@ class ShoppingListScreenTest {
             val intent = IntentCompat.getParcelableExtra(chooser, Intent.EXTRA_INTENT, Intent::class.java)
             val uri = requireNotNull(intent?.clipData).getItemAt(0).uri
             val exported = context.contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
-            val input = "parser input=$phrase"
-            assertTrue(exported.contains(input))
-            assertEquals(2, exported.substringAfterLast(input).lineSequence()
-                .count { "parser ignored=в reason=between products before quantity" in it })
+            assertTrue(exported.contains("positions=5 ignored=2"))
+            assertFalse(exported.contains(phrase))
+            assertFalse(exported.contains("Орешки"))
             clickVisible(text = "Отменить")
             repository.awaitItems("отмена добавления пяти товаров") { it == before }
         } finally {
@@ -1644,6 +1644,105 @@ class ShoppingListScreenTest {
             bounds(text = "Запись прервана.")
             submitPhrase("хлеб")
             repository.awaitItems("текст после прерывания") { it.size == 2 }
+        }
+    }
+
+    @Test
+    fun unavailableSettingsAreHandledWithTheExactPackageUri() {
+        val target = "org.example.recognizer"
+        val unavailable = object : android.content.ContextWrapper(context) {
+            override fun startActivity(intent: Intent) {
+                assertEquals(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, intent.action)
+                assertEquals("package:$target", intent.dataString)
+                throw android.content.ActivityNotFoundException()
+            }
+        }
+        assertFalse(unavailable.openApplicationSettings(target))
+    }
+
+    @Test
+    fun servicePermissionDialogWaitsForAnotherTapAfterSettings() {
+        assumeTrue(Build.VERSION.SDK_INT >= 28)
+        ui.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
+        val fake = TestSpeechSource()
+        withList(1, voiceSource = fake) { _, _ ->
+            val title = "Сервису распознавания недоступен микрофон"
+            clickVisible(description = "Ввести голосом")
+            waitUntil { fake.attempts.size == 1 }
+            val first = fake.attempts.single()
+            instrumentation.runOnMainSync {
+                first.events.ready()
+                first.events.error(SpeechProblem.ServicePermission)
+                first.events.error(SpeechProblem.ServicePermission)
+            }
+            bounds(text = title)
+            assertTrue(first.closed)
+            assertFalse(exists(text = "Открыть настройки"))
+            clickVisible(text = "Отмена")
+            bounds(description = "Ввести голосом")
+            assertFalse(exists(text = title))
+            hold(bounds(description = "Ввести голосом"))
+            waitUntil { fake.attempts.size == 2 }
+            instrumentation.runOnMainSync {
+                fake.attempts.last().events.error(SpeechProblem.ServicePermission,
+                    com.vishnya.listochek.data.input.SpeechService("com.android.settings", "Сервис теста"))
+            }
+            bounds(text = title)
+            bounds(text = context.getString(com.vishnya.listochek.R.string.voice_service_permission_message, "Сервис теста"))
+            clickVisible(text = "Открыть настройки")
+            waitUntil { ui.rootInActiveWindow?.packageName == "com.android.settings" }
+            AutoCloseInputStream(ui.executeShellCommand("input keyevent KEYCODE_BACK")).use { it.readBytes() }
+            bounds(description = "Ввести голосом")
+            assertEquals(2, fake.attempts.size)
+            clickVisible(description = "Ввести голосом")
+            waitUntil { fake.attempts.size == 3 }
+            clickVisible(description = "Завершить запись")
+            instrumentation.runOnMainSync { fake.attempts.last().events.error(SpeechProblem.Silence) }
+            bounds(description = "Ввести голосом")
+        }
+    }
+
+    @Test
+    fun blockedMicrophoneOpensAppSettingsAndWaitsForAnotherTap() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("voicePermissionPrompt") == "blocked")
+        assumeTrue(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+        val fake = TestSpeechSource()
+        withList(1, voiceSource = fake) { _, _ ->
+            val history = context.getSharedPreferences("voice_permission", 0)
+            history.edit().putBoolean("blocked", true).apply()
+            clickVisible(description = "Ввести голосом")
+            bounds(text = "Нет доступа к микрофону")
+            bounds(text = "Разрешите Листочку использовать микрофон в настройках приложения")
+            clickVisible(text = "Отмена")
+            assertTrue(fake.attempts.isEmpty())
+            clickVisible(description = "Ввести голосом")
+            clickVisible(text = "Открыть настройки")
+            waitUntil { ui.rootInActiveWindow?.packageName == "com.android.settings" }
+            ui.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
+            AutoCloseInputStream(ui.executeShellCommand("input keyevent KEYCODE_BACK")).use { it.readBytes() }
+            bounds(description = "Ввести голосом")
+            waitUntil { !history.contains("blocked") }
+            assertTrue(fake.attempts.isEmpty())
+            clickVisible(description = "Ввести голосом")
+            waitUntil { fake.attempts.size == 1 }
+        }
+    }
+
+    @Test
+    fun microphoneGrantStartsOnlyTheRequestedSession() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("voicePermissionPrompt") == "grant")
+        val fake = TestSpeechSource()
+        withList(1, voiceSource = fake) { _, _ ->
+            ui.serviceInfo = ui.serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS }
+            clickVisible(description = "Ввести голосом")
+            waitUntil("Системный диалог микрофона") {
+                val grant = ui.rootInActiveWindow?.descendants()?.firstOrNull {
+                    it.viewIdResourceName?.endsWith(":id/permission_allow_foreground_only_button") == true
+                }
+                grant?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+            }
+            waitUntil { fake.attempts.size == 1 }
+            bounds(description = "Завершить запись")
         }
     }
 
@@ -1878,6 +1977,32 @@ class ShoppingListScreenTest {
     }
 
     @Test
+    fun importNoticeWaitsForCompletedImportAndFirstVisibleSetsScreen(): Unit = withList(0) { repository, _ ->
+        val store = repository.database.syncStore()
+        val profile = com.vishnya.listochek.data.sync.Profile("uid", "family", "member", UUID.randomUUID().toString(),
+            ready = true, setCursor = 0, setNotice = true)
+        store.insert(profile)
+        val message = context.getString(com.vishnya.listochek.R.string.set_import_notice)
+        fun openSets() {
+            clickVisible(description = "Действия со списком")
+            clickVisible(text = "Наборы продуктов")
+            bounds(text = "Создать набор")
+        }
+        openSets()
+        assertFalse(exists(text = message))
+        clickVisible(text = "Готово")
+        store.update(profile.copy(setsImported = true))
+        assertTrue(repository.setNotice().first())
+        openSets()
+        bounds(text = message)
+        assertEquals(false, withTimeoutOrNull(5000) { repository.setNotice().first { !it } })
+        bounds(text = message)
+        clickVisible(text = "Готово")
+        openSets()
+        assertFalse(exists(text = message))
+    }
+
+    @Test
     fun productSetEditorRoutesDictationToDraftAndCanSaveAndAddSet() {
         ui.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
         val fake = TestSpeechSource()
@@ -1930,6 +2055,7 @@ class ShoppingListScreenTest {
                 clickVisible(description = "Ввести голосом")
                 waitUntil { fake.attempts.size == attempt + 1 }
                 instrumentation.runOnMainSync { fake.attempts[attempt].events.result("Жучка") }
+                clickVisible(description = "Редактировать: Жучка")
                 clickVisible(text = "Жужка · набор (1)")
                 bounds(text = "Очень спелые · Нет в списке")
             }

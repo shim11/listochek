@@ -1,6 +1,7 @@
 package com.vishnya.listochek.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -28,6 +29,13 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.res.stringResource
+import com.vishnya.listochek.R
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,23 +67,24 @@ class MainActivity : ComponentActivity() {
 
     private var voiceTarget: ShoppingListViewModel? = null
     private var pendingPermission: Pair<VoiceOptions, Boolean>? = null
+    private var showMicrophoneSettings by mutableStateOf(false)
     private val voice by lazy {
         SpeechSession(speechSourceOverride?.invoke(this) ?: AndroidSpeechSource(this), lifecycleScope,
             onDraft = { voiceTarget?.acceptSpeech(it) },
-            now = SystemClock::elapsedRealtime, log = (application as ListochekApplication).diagnostics::record,
-            logging = { (application as ListochekApplication).diagnostics.enabled })
+            now = SystemClock::elapsedRealtime, log = (application as ListochekApplication).diagnostics::record)
     }
     private val permissionHistory by lazy { getSharedPreferences("voice_permission", MODE_PRIVATE) }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val requested = pendingPermission
         pendingPermission = null
-        if (granted) {
+        if (granted && hasMicrophonePermission()) {
             permissionHistory.edit { remove("blocked") }
             if (requested != null && canRecord()) voice.start(requested.first, requested.second)
-        } else {
+        } else if (requested != null) {
             val blocked = !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
-            if (requested != null) permissionHistory.edit { putBoolean("blocked", blocked) }
-            voice.showProblem(if (blocked) SpeechProblem.PermissionBlocked else SpeechProblem.PermissionDenied)
+            permissionHistory.edit { putBoolean("blocked", blocked) }
+            if (blocked) showMicrophoneSettings = true
+            else voice.showProblem(SpeechProblem.PermissionDenied)
         }
     }
     private val screenOff = object : BroadcastReceiver() {
@@ -105,6 +114,16 @@ class MainActivity : ComponentActivity() {
     private fun receiveInvitation(intent: Intent) {
         inbox.receive(intent.action, intent.dataString)
         if (intent.action == Intent.ACTION_VIEW) intent.data = null
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (hasMicrophonePermission()) {
+            if (permissionHistory.contains("blocked")) permissionHistory.edit { remove("blocked") }
+            showMicrophoneSettings = false
+            if (voice.state.value.problem in listOf(SpeechProblem.PermissionDenied, SpeechProblem.PermissionBlocked))
+                voice.clearProblem()
+        }
     }
 
     override fun onPause() {
@@ -139,12 +158,12 @@ class MainActivity : ComponentActivity() {
         }
         if (!canRecord() || pendingPermission != null) return
         when {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ->
-                voice.start(options, continuous)
+            hasMicrophonePermission() -> voice.start(options, continuous)
             permissionHistory.getBoolean("blocked", false) &&
                 !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) ->
-                voice.showProblem(SpeechProblem.PermissionBlocked)
+                showMicrophoneSettings = true
             else -> {
+                voice.clearProblem()
                 pendingPermission = options to continuous
                 permission.launch(Manifest.permission.RECORD_AUDIO)
             }
@@ -152,7 +171,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openAppSettings() {
-        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        if (!openApplicationSettings(packageName)) showMicrophoneSettings = true
     }
 
     @Composable
@@ -195,6 +214,49 @@ class MainActivity : ComponentActivity() {
                     inbox = inbox,
                     onMicrophone = ::microphone, onInterruptVoice = ::interruptVoice, onAppSettings = ::openAppSettings,
                 )
+                val serviceError = speech.problem == SpeechProblem.ServicePermission
+                if (showMicrophoneSettings || serviceError) {
+                    val service = speech.service
+                    val target = if (serviceError) service?.packageName else packageName
+                    var manual by remember(target) { mutableStateOf(target == null) }
+                    val dismiss = {
+                        showMicrophoneSettings = false
+                        if (serviceError) voice.clearProblem()
+                    }
+                    AlertDialog(
+                        onDismissRequest = dismiss,
+                        title = {
+                            Text(stringResource(if (serviceError) R.string.voice_service_permission_title
+                                else R.string.voice_permission_title))
+                        },
+                        text = {
+                            val message = when {
+                                !serviceError && manual -> stringResource(R.string.voice_permission_manual)
+                                !serviceError -> stringResource(R.string.voice_permission_message)
+                                service == null -> stringResource(R.string.voice_service_permission_unknown)
+                                else -> {
+                                    val name = service.label ?: service.packageName
+                                    val details = stringResource(R.string.voice_service_permission_message, name)
+                                    if (manual) details + "\n\n" + stringResource(R.string.voice_service_permission_manual, name)
+                                    else details
+                                }
+                            }
+                            Text(message)
+                        },
+                        dismissButton = {
+                            TextButton(onClick = dismiss) {
+                                Text(stringResource(R.string.cancel))
+                            }
+                        },
+                        confirmButton = {
+                            if (!manual && target != null) {
+                                TextButton(onClick = {
+                                    if (openApplicationSettings(target)) dismiss() else manual = true
+                                }) { Text(stringResource(R.string.voice_open_settings)) }
+                            }
+                        },
+                    )
+                }
             }
         }
     }
@@ -202,5 +264,20 @@ class MainActivity : ComponentActivity() {
     internal companion object {
         // Instrumentation supplies callbacks through the same session controller as the Android source.
         var speechSourceOverride: ((Context) -> SpeechSource)? = null
+    }
+}
+
+internal fun Context.hasMicrophonePermission() =
+    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+internal fun Context.openApplicationSettings(packageName: String): Boolean {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+    return try {
+        startActivity(intent)
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
     }
 }

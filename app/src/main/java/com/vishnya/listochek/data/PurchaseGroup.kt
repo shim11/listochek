@@ -24,7 +24,7 @@ internal sealed interface PurchaseGroupResult {
         } || changes.any { it.aliases.isNotEmpty() } || corrections.isNotEmpty()
     }
     data class DuplicateReview(val candidates: Map<Int, List<PossibleDuplicate>>) : PurchaseGroupResult
-    data class Conflict(val name: String, val aliasProblem: AliasProblem? = null) : PurchaseGroupResult
+    data class Conflict(val name: String, val aliasProblem: AliasProblem? = null, val unavailable: Boolean = false) : PurchaseGroupResult
     data class CorrectionConflict(val spelling: String) : PurchaseGroupResult
     data class NoteConflict(val index: Int, val note: NoteReview) : PurchaseGroupResult
 }

@@ -35,6 +35,8 @@ internal data class ProductSetDraft(
 internal sealed interface ProductSetSaveResult {
     data object Saved : ProductSetSaveResult
     data object Invalid : ProductSetSaveResult
+    data object Deleted : ProductSetSaveResult
+    data object Unavailable : ProductSetSaveResult
     data class NameConflict(val name: String) : ProductSetSaveResult
     data class CorrectionConflict(val spelling: String) : ProductSetSaveResult
 }

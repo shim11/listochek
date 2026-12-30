@@ -62,6 +62,17 @@ class ProductSetInputTest {
         assertTrue(ambiguous.needsReview)
     }
 
+    @Test fun sharedAliasRequiresChoiceForTextAndSpeech() {
+        val templates = sets + template("party", "Праздник", "Шашлык")
+        for (language in listOf(null, "ru-RU")) {
+            val row = PurchaseMatcher(catalog, "ru", language, sets = templates).analyze("Шашлык").single()
+            assertTrue(row.needsReview)
+            assertNull(row.setMatch)
+            assertEquals(setOf("bbq", "party"), row.setOptions.map { it.template.set.id }.toSet())
+            assertEquals("user:bbq", row.options.single().productId)
+        }
+    }
+
     @Test fun ingredientOnlyParserHandlesFiveSpokenQuantities() {
         val rows = PurchaseMatcher(catalog, "ru", "ru-RU").analyze(
             "Килограмм помидоров, две луковицы, три зубчика чеснока, пучок петрушки и пучок кинзы",

@@ -192,7 +192,7 @@ internal class PurchaseMatcher(
     private fun nameMatch(name: String): Int {
         checkCancelled()
         return when {
-            exact(name).isNotEmpty() || learned(name) != null || setIndex.exact(name) != null ||
+            exact(name).isNotEmpty() || learned(name) != null || setIndex.exact(name).isNotEmpty() ||
                 setCorrection(name) != null -> PurchaseAnalyzer.EXACT_NAME
             grammatical(name).isNotEmpty() -> PurchaseAnalyzer.INFLECTED_NAME
             else -> PurchaseAnalyzer.UNKNOWN_NAME
@@ -212,7 +212,7 @@ internal class PurchaseMatcher(
         val correction = setCorrection(item.name)
         val productCorrection = learned(item.name)
         val correctedSet = correction?.let { setIndex.byId(it.productId, it) }
-        val direct = listOfNotNull(exactSet, correctedSet).distinctBy { it.template.set.id }
+        val direct = (exactSet + listOfNotNull(correctedSet)).distinctBy { it.template.set.id }
         val phonetic = if (voiceLanguage != null && direct.isEmpty() && exactProducts.isEmpty() &&
             row.productId == null) setIndex.phonetic(item.name) else emptyList()
         val candidates = direct.ifEmpty { phonetic }

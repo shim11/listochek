@@ -33,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -46,6 +47,9 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -76,6 +80,20 @@ internal fun ProductSetsScreen(
     sets: List<ProductSetTemplate>, model: ShoppingListViewModel, close: () -> Unit,
 ) {
     BackHandler(onBack = close)
+    val pending by model.setNotice.collectAsStateWithLifecycle(false)
+    var notice by remember { mutableStateOf(false) }
+    var visible by remember { mutableStateOf(false) }
+    var resumed by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        resumed = true
+        onPauseOrDispose { resumed = false }
+    }
+    LaunchedEffect(pending, visible, resumed) {
+        if (pending && visible && resumed) {
+            withFrameNanos { }
+            if (visible && resumed && model.consumeSetNotice()) notice = true
+        }
+    }
     var deleting by remember { mutableStateOf<ProductSetTemplate?>(null) }
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.safeDrawingPadding().padding(horizontal = 16.dp)) {
@@ -84,6 +102,9 @@ internal fun ProductSetsScreen(
                     modifier = Modifier.padding(vertical = 10.dp))
                 TextButton(onClick = close) { Text(stringResource(R.string.done_appearance)) }
             }
+            if (pending || notice) Text(stringResource(R.string.set_import_notice), Modifier.padding(vertical = 8.dp)
+                .onGloballyPositioned { visible = !it.boundsInWindow().isEmpty },
+                color = MaterialTheme.colorScheme.primary)
             Button(onClick = { model.openProductSetEditor() }) { Text(stringResource(R.string.set_create)) }
             LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                 if (sets.isEmpty()) item {
@@ -358,6 +379,8 @@ internal fun ProductSetEditorScreen(
                 val message = when (result) {
                     is ProductSetSaveResult.NameConflict -> stringResource(R.string.set_name_conflict, result.name)
                     is ProductSetSaveResult.CorrectionConflict -> stringResource(R.string.set_correction_conflict, result.spelling)
+                    ProductSetSaveResult.Deleted -> stringResource(R.string.set_removed)
+                    ProductSetSaveResult.Unavailable -> stringResource(R.string.set_product_unavailable)
                     else -> stringResource(R.string.set_save_invalid)
                 }
                 Text(message, color = MaterialTheme.colorScheme.error)

@@ -15,13 +15,14 @@ internal interface SyncProvider {
     suspend fun recover(profile: Profile, operation: JSONObject, hash: String): JSONObject =
         throw Rejected("recovery unavailable")
     suspend fun catalog(profile: Profile, operation: JSONObject? = null): JSONObject? = null
+    suspend fun sets(profile: Profile, operation: JSONObject? = null): JSONObject? = null
     suspend fun events(scope: Scope, after: Long, through: Long): List<JSONObject> = emptyList()
     fun validateImport(operation: JSONObject) = Unit
 }
 
 internal class Rejected(message: String) : Exception(message)
 internal enum class Delivery { Sent, Idle, Waiting, Blocked, Recover }
-internal enum class SyncConflict { SkippedRows, DeletedEdit, RenameRejected }
+internal enum class SyncConflict { SkippedRows, DeletedEdit, RenameRejected, SetDeleted, SetRename, SetNumbered, ProductUnavailable, Devices, Purchases, Ingredients }
 
 internal class SyncEngine(
     context: Context,
@@ -49,9 +50,28 @@ internal class SyncEngine(
         check(active() == scope)
         val capability = if (proposed.catalogCursor < 0) provider.catalog(proposed) else null
         if (capability != null) check(capability.getInt("protocol") == 3 && capability.getLong("revision") >= 0)
+        val sets = if (proposed.setCursor < 0 && (capability != null || proposed.catalogCursor >= 0))
+            provider.sets(proposed) else null
         return db.withTransaction {
             check(active() == scope && session() == generation)
-            connectLocal(scope, replace, proposed, capability, generation)
+            val profile = connectLocal(scope, replace, proposed, capability, generation)
+            if (sets == null || profile.setCursor >= 0) return@withTransaction profile
+            check(sets.getInt("protocol") == 4 && sets.getLong("revision") >= 0)
+            snapshot.saveRecovery(profile, "sets-" + profile.importId)
+            val initialized = profile.copy(setCursor = 0, setTarget = sets.getLong("revision"))
+            store.update(initialized)
+            val templates = db.productSetDao().all()
+            val privateIds = store.privateProducts().toSet()
+            val required = templates.flatMap { it.items }.map { it.productId }.toSet().intersect(privateIds)
+            if (required.isNotEmpty()) {
+                CatalogChanges.read(db.userCatalogDao()).enqueue(store, initialized, required = required)
+            }
+            for (template in templates) {
+                store.enqueueSet(initialized, requireNotNull(setChange(null, template, importing = true)))
+            }
+            store.enqueueSet(initialized, JSONObject().put("kind", "finish"))
+            check(active() == scope && session() == generation)
+            initialized
         }
     }
 
@@ -65,6 +85,7 @@ internal class SyncEngine(
             check(previous == replace && previous.scope != scope)
             check(store.queue().all { it.scope == previous.scope })
             if (previous.catalogCursor >= 0) snapshot.detachCatalog(previous)
+            if (previous.setCursor >= 0) snapshot.detachSets(previous)
             val slot = store.nextArchiveSlot()
             check(store.archiveProfile(slot) == 1)
             store.archiveQueue(slot)
@@ -105,6 +126,70 @@ internal class SyncEngine(
         val current = store.profile() ?: return@withTransaction
         if (current.scope == scope && active() == scope && current.catalogCursor >= 0 &&
             revision > current.catalogTarget) store.update(current.copy(catalogTarget = revision))
+    }
+
+    suspend fun observeSets(scope: Scope, revision: Long) = db.withTransaction {
+        val current = store.profile() ?: return@withTransaction
+        if (current.scope == scope && active() == scope && current.setCursor >= 0 &&
+            revision > current.setTarget) store.update(current.copy(setTarget = revision))
+    }
+
+    private suspend fun pullSets(generation: Long): Delivery? {
+        val profile = store.profile() ?: return null
+        if (!profile.setsImported || !profile.setsPending || store.head() != null) return null
+        if (active() != profile.scope || session() != generation) return Delivery.Blocked
+        val reply = requireNotNull(provider.sets(profile))
+        return db.withTransaction {
+            val current = store.profile() ?: return@withTransaction Delivery.Blocked
+            if (current != profile || store.head() != null) return@withTransaction Delivery.Sent
+            check(active() == profile.scope && session() == generation)
+            val revision = reply.getLong("revision")
+            check(reply.getInt("protocol") == 4 && revision >= profile.setTarget)
+            val catalog = reply.optLong("catalogRevision")
+            if (catalog > profile.catalogCursor) {
+                store.update(profile.copy(catalogTarget = maxOf(profile.catalogTarget, catalog)))
+            } else {
+                db.applySets(reply)
+                store.update(profile.copy(setCursor = revision, setTarget = revision))
+            }
+            check(active() == profile.scope && session() == generation)
+            Delivery.Sent
+        }
+    }
+
+    private suspend fun sendSets(profile: Profile, pending: Pending, operation: JSONObject, generation: Long): Delivery {
+        val reply = requireNotNull(provider.sets(profile, operation))
+        val reason = reply.optString("conflict")
+        val result = db.withTransaction {
+            if (!owns(pending) || active() != profile.scope || session() != generation)
+                return@withTransaction Delivery.Blocked
+            val current = requireNotNull(store.profile())
+            val revision = reply.getLong("revision")
+            check(reply.getInt("protocol") == 4 && reply.getString("operationId") == pending.operationId)
+            check(current.setSequence == profile.setSequence && revision > current.setCursor)
+            check(store.acknowledge(pending.operationId, requireNotNull(pending.lease)) == 1)
+            val finished = current.setsImported || operation.getJSONObject("change").getString("kind") == "finish"
+            val catalog = maxOf(current.catalogTarget, reply.optLong("catalogRevision"))
+            val apply = finished && catalog <= current.catalogCursor
+            if (apply) db.applySets(reply)
+            store.update(current.copy(setSequence = current.setSequence + 1, setsImported = finished,
+                setNotice = current.setNotice || reason == "import", catalogTarget = catalog,
+                setCursor = if (apply) revision else current.setCursor, setTarget = maxOf(current.setTarget, revision)))
+            check(active() == profile.scope && session() == generation)
+            Delivery.Sent
+        }
+        if (result == Delivery.Sent && active() == profile.scope && session() == generation) {
+            when (reason) {
+                "rename" -> conflict(SyncConflict.SetRename)
+                "numbered" -> conflict(SyncConflict.SetNumbered)
+                "deleted" -> conflict(SyncConflict.SetDeleted)
+                "unavailable" -> conflict(SyncConflict.ProductUnavailable)
+                "devices" -> conflict(SyncConflict.Devices)
+                "purchases" -> conflict(SyncConflict.Purchases)
+                "ingredients" -> conflict(SyncConflict.Ingredients)
+            }
+        }
+        return result
     }
 
     private suspend fun pullCatalog(generation: Long): Delivery? {
@@ -163,6 +248,7 @@ internal class SyncEngine(
         val started = SyncLog.now()
         try {
             pullCatalog(generation)?.let { return it }
+            pullSets(generation)?.let { return it }
         } catch (error: IOException) {
             return Delivery.Waiting
         }
@@ -177,6 +263,7 @@ internal class SyncEngine(
             val request = SyncLog.now()
             SyncLog.event("request", "op=$trace sequence=${profile.sequence + 1}")
             val operation = JSONObject(pending.payload)
+            if (pending.isSets) return sendSets(profile, pending, operation, generation)
             if (pending.isCatalog) {
                 val reply = requireNotNull(provider.catalog(profile, operation))
                 return db.withTransaction {
@@ -212,7 +299,8 @@ internal class SyncEngine(
             val applying = SyncLog.now()
             val result = db.withTransaction {
                 if (!owns(pending) || active() != pending.scope || session() != generation) return@withTransaction Delivery.Blocked
-                check(store.profile()?.copy(catalogTarget = profile.catalogTarget) == profile)
+                check(store.profile()?.copy(catalogTarget = profile.catalogTarget, setTarget = profile.setTarget,
+                    setNotice = profile.setNotice) == profile)
                 if (reply.has("cancellation")) {
                     check(hash != null)
                     applyCancellation(profile, pending, reply, events)
@@ -225,6 +313,7 @@ internal class SyncEngine(
             if (result == Delivery.Sent && session() == generation && active() == pending.scope &&
                 (ack.optJSONArray("ignored")?.length() ?: 0) > 0) {
                 when (operation.getString("type")) {
+                    "add" -> conflict(SyncConflict.ProductUnavailable)
                     "clear", "undo" -> conflict(SyncConflict.SkippedRows)
                     "patch" -> {
                         val fields = operation.getJSONObject("fields")
@@ -289,6 +378,7 @@ internal class SyncEngine(
         val profile = store.profile() ?: return false
         if (!profile.ready || profile.scope != scope || active() != scope) return false
         val revision = reply.getLong("revision")
+        if (reply.has("setRevision")) observeSets(scope, reply.getLong("setRevision"))
         if (profile.catalogCursor >= 0 && reply.optLong("catalogRevision") > profile.catalogCursor) return false
         if (revision <= profile.revision) return true
         // Отправитель получит события вместе с подтверждением. Проверяем ещё раз в транзакции.
@@ -367,6 +457,7 @@ internal class SyncEngine(
             val id = row.getString("id")
             check(UUID.fromString(id).toString() == id && result.put(id, row) == null)
         }
+        val serverRows = result.keys.toSet()
         val history = repository.history
         val provisional = ack?.getString("operationId")
         val cleared = provisional != null && history.find(provisional) == null
@@ -396,7 +487,7 @@ internal class SyncEngine(
         val ignored = if (skipped == null) emptySet() else List(skipped.length()) { skipped.getString(it) }.toSet()
         for (next in store.queue()) {
             check(next.scope == profile.scope && next.lease == null)
-            if (next.isCatalog) continue
+            if (next.isCatalog || next.isSets) continue
             val op = JSONObject(next.payload)
             val id = op.optString("id")
             if (aliases.has(id)) op.put("id", aliases.getString(id))
@@ -458,7 +549,7 @@ internal class SyncEngine(
         }
         val decoded = result.values.sortedWith(compareBy({ it.getLong("order") }, { it.getString("id") })).map { item ->
             val id = item.getString("id")
-            val row = catalog.resolve(item, local[id])
+            val row = catalog.resolve(item, local[id], fromServer = id in serverRows)
             val link = when {
                 id in links -> links[id]
                 !item.isNull("eventId") -> item.getString("eventId")
@@ -475,8 +566,10 @@ internal class SyncEngine(
         }
         // Legacy list rows can introduce a missing product. Bootstrap only those new entries.
         if (before != null) CatalogChanges.read(db.userCatalogDao()).enqueue(store, profile, before, initial = true)
-        val target = maxOf(requireNotNull(store.profile()).catalogTarget, reply.optLong("catalogRevision"))
-        store.update(profile.copy(revision = revision, ready = true, catalogTarget = target,
+        val latest = requireNotNull(store.profile())
+        val target = maxOf(latest.catalogTarget, reply.optLong("catalogRevision"))
+        store.update(latest.copy(revision = revision, ready = true, catalogTarget = target,
+            setTarget = maxOf(latest.setTarget, reply.optLong("setRevision")),
             sequence = profile.sequence + if (ack == null) 0 else 1))
     }
 }

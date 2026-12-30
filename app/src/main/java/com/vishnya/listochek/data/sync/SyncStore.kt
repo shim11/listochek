@@ -24,8 +24,14 @@ internal data class Profile(
     @ColumnInfo(defaultValue = "-1") val catalogCursor: Long = -1,
     @ColumnInfo(defaultValue = "0") val catalogSequence: Long = 0,
     @ColumnInfo(defaultValue = "0") val catalogTarget: Long = 0,
+    @ColumnInfo(defaultValue = "-1") val setCursor: Long = -1,
+    @ColumnInfo(defaultValue = "0") val setSequence: Long = 0,
+    @ColumnInfo(defaultValue = "0") val setTarget: Long = 0,
+    @ColumnInfo(defaultValue = "0") val setsImported: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val setNotice: Boolean = false,
 ) {
     val scope get() = Scope(uid, familyId, membershipId)
+    val setsPending get() = setCursor >= 0 && setCursor < setTarget
 }
 
 @Entity(tableName = "sync_outbox")
@@ -57,6 +63,9 @@ internal data class PrivateProduct(@PrimaryKey val id: String)
 
 @Dao
 internal interface SyncStore {
+    @Query("UPDATE sync_profile SET setNotice = 0 WHERE slot = 1 AND setsImported = 1 AND setNotice = 1")
+    suspend fun consumeSetNotice(): Int
+
     @Query("SELECT id FROM catalog_private")
     suspend fun privateProducts(): List<String>
 

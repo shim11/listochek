@@ -47,7 +47,7 @@ internal data class ProductSetItem(
         entity = ProductSet::class, parentColumns = ["id"], childColumns = ["setId"],
         onDelete = ForeignKey.CASCADE,
     )],
-    indices = [Index("setId"), Index("nameKey", unique = true)],
+    indices = [Index("setId"), Index("nameKey")],
 )
 internal data class ProductSetAlias(
     @PrimaryKey val id: String,

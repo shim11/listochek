@@ -456,6 +456,195 @@ test("cloud pilot: Google membership, revocation, bounded reads and denied write
   await send(owner,"PERMISSION_DENIED",{membershipId:ownerId});
 });
 
+
+async function setupSets() {
+  const {owner, guest, family} = await setupSync();
+  const ref = db.doc("families/"+family.id);
+  const client = async user => {
+    const membershipId = (await db.doc("users/"+user.uid).get()).get("membershipId");
+    const base = {familyId: family.id, membershipId, clientId: randomUUID()};
+    const callSync = (data, error) => call(user, {...base,...data}, error, "familySync");
+    let sequence = 0;
+    const packet = change => ({protocol:4, sequence:++sequence, operationId:randomUUID(), change});
+    return {
+      base, callSync, packet, write: change => callSync(packet(change)),
+      read: () => callSync({protocol:4}),
+      list: (sequence, op) => callSync({protocol:2,sequence,operations:[op]}),
+      catalog: (sequence, changes) => callSync({protocol:3,sequence,operationId:randomUUID(),initial:false,changes}),
+    };
+  };
+  const [a,b] = await Promise.all([client(owner),client(guest)]);
+  await a.list(1,operation("import",{items:[]}));
+  return {a,b,ref};
+}
+const ingredient = (productId = "b0001", fields = {}) =>
+  ({id:randomUUID(), productId, name:"Молоко", quantity:null, unit:null, note:null, ...fields});
+const template = (name, items, aliases = []) =>
+  ({kind:"import", id:randomUUID(), name, items, aliases:aliases.map(name=>({id:randomUUID(),name})),removed:[],dropped:[]});
+const patchSet = (id, fields) => ({kind:"patch",id,items:[],aliases:[],removed:[],dropped:[],...fields});
+
+test("sets: import, rational measures, concurrent naming, retries and isolated revisions", async () => {
+  const {a,b,ref} = await setupSets();
+  const first = template("Жужка", [ingredient("b0001",{quantity:"1",unit:"л"}),ingredient("b0002")],["Суп"]);
+  const same = template("  ЖУЖКА ", [ingredient("b0002"),ingredient("b0001",{quantity:"1000",unit:"мл"})],["СУП","Обед"]);
+  await a.write(first);
+  const request = b.packet(same);
+  await b.callSync(request);
+  assert.equal((await b.callSync(request)).revision,2);
+  await b.callSync({...request,operationId:randomUUID()},"INVALID_ARGUMENT");
+  const merged = (await a.read()).sets[0];
+  assert.deepEqual(merged.items, first.items);
+  assert.deepEqual(merged.aliases.map(a=>a.name),["Суп","Обед"]);
+  const changes = await Promise.all([a,b].map((c,i)=>c.write(template("Жужка",[ingredient("b0001",{note:String(i)})]))));
+  assert.ok(changes.every(reply=>reply.conflict==="import"));
+  const state = await a.read();
+  assert.deepEqual(state.sets.map(s=>s.name),["Жужка","Жужка (2)","Жужка (3)"]);
+  assert.equal(state.revision,4);
+  const list = (await ref.collection("sync").doc("list").get()).data();
+  assert.equal(list.revision,1);
+  assert.equal(list.setRevision,4);
+  assert.deepEqual(JSON.parse(list.snapshot),[]);
+  await a.callSync({protocol:4,membershipId:b.base.membershipId},"PERMISSION_DENIED");
+  await a.callSync({protocol:4,clientId:b.base.clientId},"PERMISSION_DENIED");
+});
+
+test("sets: accepted renames retain actual names across concurrent edits and retries", async () => {
+  const {a,b} = await setupSets();
+  const first = template("Суп", [ingredient(), ingredient("b0002")], ["Обед"]);
+  await a.write(first);
+  await b.write(template("Ужин", [ingredient()], ["Суп"]));
+  await Promise.all([a,b].map(client => client.write({kind:"finish"})));
+  const rename = name => patchSet(first.id, {name});
+  const request = a.packet(rename("Солянка"));
+  await a.callSync(request);
+  await b.write(rename("Рассольник"));
+  const replay = await a.callSync(request);
+  assert.equal(replay.sets[0].name, "Рассольник");
+  assert.deepEqual(replay.sets[0].aliases.map(x=>x.name), ["Обед","Суп","Солянка"]);
+  assert.equal(replay.sets[0].aliases[1].id, request.operationId);
+  assert.equal((await a.write(rename(" УЖИН "))).conflict, "rename");
+  await a.write(rename("  РАССОЛЬНИК "));
+  const promoted = (await a.write(rename("обед"))).sets[0];
+  assert.deepEqual(promoted.aliases.map(x=>x.name), ["Суп","Солянка","  РАССОЛЬНИК "]);
+  assert.deepEqual(promoted.items, first.items);
+  assert.equal(promoted.id, first.id);
+  await Promise.all([a.write(rename("Борщ")), b.write(rename("Щи"))]);
+  const final = (await b.read()).sets[0];
+  assert.deepEqual([final.name,...final.aliases.map(x=>x.name)].sort(),
+    ["Борщ","Щи","обед","Суп","Солянка","  РАССОЛЬНИК "].sort());
+});
+
+test("sets: field patches, shared aliases, order, duplicate requirements and deletion wins", async () => {
+  const {a,b} = await setupSets();
+  const one = ingredient(), two = ingredient("b0002");
+  const first = template("Завтрак",[one,two],["Утро"]);
+  await a.write(first);
+  await a.write({kind:"finish"});
+  await b.write({kind:"finish"});
+  const add = ingredient(), other = ingredient();
+  const edit = fields => patchSet(first.id,fields);
+  await Promise.all([
+    a.write(edit({items:[{id:one.id,quantity:"2"},add]})),
+    b.write(edit({items:[{id:one.id,note:"жирное"},other]})),
+  ]);
+  const updated = (await a.read()).sets[0];
+  assert.equal(updated.items[0].quantity,"2");
+  assert.equal(updated.items[0].note,"жирное");
+  assert.equal(updated.items.length,4);
+  await b.write(edit({order:[two.id,one.id],items:[{id:one.id,quantity:"3"}]}));
+  const reordered = (await a.read()).sets[0].items;
+  assert.deepEqual(reordered.slice(0,2).map(i=>i.id),[two.id,one.id]);
+  assert.equal(reordered[1].quantity,"3");
+  const next = {...template("Ужин",[ingredient()]),kind:"create"};
+  await b.write(next);
+  const rename = await a.write(edit({name:"Ужин",dropped:[first.aliases[0].id],aliases:[{id:randomUUID(),name:"Вечер"}]}));
+  assert.equal(rename.conflict,"rename");
+  assert.equal(rename.sets[0].name,"Завтрак");
+  assert.equal(rename.sets[0].aliases[0].name,"Вечер");
+  await b.write(edit({removed:[one.id]}));
+  assert.equal((await a.write(edit({items:[{id:one.id,note:"поздно"}]}))).conflict,"deleted");
+  await a.write({kind:"delete",id:first.id});
+  assert.equal((await b.write(edit({name:"Вернуть"}))).conflict,"deleted");
+  assert.deepEqual((await b.read()).sets.map(s=>s.name),["Ужин"]);
+});
+
+test("sets: product deletion requires all devices and fences stale catalog, list and set references", async () => {
+  const {a,b,ref} = await setupSets();
+  const id = "user:"+randomUUID();
+  const product = {kind:"product",id,name:"Тыква"};
+  const category = {kind:"category",id:"user:"+randomUUID(),name:"Ферма"};
+  await a.catalog(1,[product,category,{kind:"preference",id,category:category.id},{kind:"alias",id,name:"Овощ",remove:false}]);
+  await a.write({kind:"finish"});
+  const remove = {kind:"removeProduct",id};
+  assert.equal((await a.write(remove)).conflict,"devices");
+  const access = ref.collection("sync").doc("setAccess");
+  await access.set({clients:[a.base,b.base]});
+  assert.equal((await a.write(remove)).conflict,"devices");
+  await b.write({kind:"finish"});
+  const set = {...template("Обед",[ingredient(id)]),kind:"create"};
+  await b.write(set);
+  assert.equal((await a.write(remove)).conflict,"ingredients");
+  await b.write({kind:"delete",id:set.id});
+  const row = item("Тыква",{productId:id});
+  await a.list(2,operation("add",{items:[row]}));
+  assert.equal((await b.write(remove)).conflict,"purchases");
+  await a.list(3,operation("patch",{id:row.id,fields:{purchased:true}}));
+  assert.equal((await b.write(remove)).conflict,"purchases");
+  await a.list(4,operation("delete",{id:row.id}));
+  const request = b.packet(remove);
+  const reply = await b.callSync(request);
+  assert.equal(reply.conflict,undefined);
+  assert.equal((await b.callSync(request)).catalogRevision,reply.catalogRevision);
+  const records = ref.collection("catalogRecords");
+  assert.equal((await records.doc("product-"+id).get()).get("deleted"),true);
+  assert.equal((await records.doc("preference-"+id).get()).exists,false);
+  assert.equal((await records.doc("category-"+category.id).get()).exists,true);
+  assert.equal((await ref.collection("events").get()).size,1);
+  await a.catalog(2,[product]);
+  assert.equal((await records.doc("product-"+id).get()).get("deleted"),true);
+  assert.equal((await a.write({...set,id:randomUUID()})).conflict,"unavailable");
+  const old = await a.list(5,operation("add",{items:[item("Тыква",{productId:id})]}));
+  assert.equal(old.items.length,0);
+  assert.equal(old.acknowledgements[0].ignored.length,1);
+  await a.callSync(a.packet({kind:"removeProduct",id:"b0001"}),"INVALID_ARGUMENT");
+});
+
+test("sets: concurrent purchase and deletion cannot leave a dangling product", async () => {
+  const {a,b,ref} = await setupSets();
+  await Promise.all([a,b].map(c=>c.write({kind:"finish"})));
+  const id = "user:"+randomUUID();
+  await a.catalog(1,[{kind:"product",id,name:"Тыква"}]);
+  await ref.collection("sync").doc("setAccess").set({clients:[a.base,b.base]});
+  const row = item("Тыква",{productId:id});
+  const [removed,added] = await Promise.all([
+    b.write({kind:"removeProduct",id}),
+    a.list(2,operation("add",{items:[row]})),
+  ]);
+  assert.ok(removed.conflict === "purchases" && added.items.length === 1 ||
+    !removed.conflict && added.items.length === 0);
+  const record = await ref.collection("catalogRecords").doc("product-"+id).get();
+  assert.equal(record.get("deleted") === true, added.items.length === 0);
+});
+
+test("sets: races with new references and unregistered legacy clients", async () => {
+  const {a,b,ref} = await setupSets();
+  await Promise.all([a,b].map(c=>c.write({kind:"finish"})));
+  const id = "user:"+randomUUID();
+  await a.catalog(1,[{kind:"product",id,name:"Тыква"}]);
+  const access = ref.collection("sync").doc("setAccess");
+  await access.set({clients:[a.base,b.base]});
+  const [removed,added] = await Promise.all([
+    a.write({kind:"removeProduct",id}),
+    b.write({...template("Обед",[ingredient(id)]),kind:"create"}),
+  ]);
+  assert.ok(removed.conflict === "ingredients" && !added.conflict ||
+    !removed.conflict && added.conflict === "unavailable");
+  const next = "user:"+randomUUID();
+  await a.catalog(2,[{kind:"product",id:next,name:"Кабачок"}]);
+  await b.callSync({protocol:2,clientId:randomUUID(),sequence:1,operations:[operation("import",{items:[]})]});
+  assert.equal((await a.write({kind:"removeProduct",id:next})).conflict,"devices");
+});
+
 async function setupSync() {
   const [owner, guest] = await Promise.all([account(), account()]);
   const {family} = await call(owner, create);

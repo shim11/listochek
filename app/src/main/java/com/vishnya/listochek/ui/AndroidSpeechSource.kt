@@ -1,5 +1,6 @@
 package com.vishnya.listochek.ui
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -13,6 +14,9 @@ import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Log
+import com.vishnya.listochek.BuildConfig
+import com.vishnya.listochek.data.input.SpeechService
 import androidx.annotation.RequiresApi
 import com.vishnya.listochek.data.input.MAX_SPEECH_RESULTS
 import com.vishnya.listochek.data.input.SpeechAlternative
@@ -76,6 +80,7 @@ private class AndroidSpeechAttempt(
     }
 
     private var recognizer: SpeechRecognizer? = null
+    private var service: SpeechService? = null
     private var events: SpeechEvents? = null
     private var supportTimeout: Runnable? = null
     private var listening = false
@@ -160,7 +165,16 @@ private class AndroidSpeechAttempt(
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             events?.error(SpeechProblem.ServiceMissing)
         } else {
-            val system = SpeechRecognizer.createSpeechRecognizer(context)
+            val component = configuredRecognizer(context)
+            val system = if (component == null) SpeechRecognizer.createSpeechRecognizer(context)
+                else SpeechRecognizer.createSpeechRecognizer(context, component)
+            service = component?.let {
+                val label = runCatching {
+                    val info = context.packageManager.getApplicationInfo(it.packageName, 0)
+                    info.loadLabel(context.packageManager).toString().trim().takeIf(String::isNotEmpty)
+                }.getOrNull()
+                SpeechService(it.packageName, label)
+            }
             recognizer = system
             listen(system, false)
         }
@@ -168,9 +182,7 @@ private class AndroidSpeechAttempt(
 
     private fun listen(target: SpeechRecognizer, local: Boolean) = safely(SpeechProblem.Other) {
         val mode = if (continuous && Build.VERSION.SDK_INT >= 33) support.segmentMode else SegmentMode.None
-        val configuredService = if (local) "on-device" else runCatching {
-            Settings.Secure.getString(context.contentResolver, "voice_recognition_service")
-        }.getOrNull()
+        val configuredService = service?.packageName ?: "unknown"
         trace("Android startListening recognizer=${if (local) "local" else "system"} " +
             "configuredService=$configuredService api=${Build.VERSION.SDK_INT} segmentMode=$mode " +
             "minimumMs=${request.getIntExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 0)} " +
@@ -241,8 +253,7 @@ private class AndroidSpeechAttempt(
 
             override fun onError(error: Int) {
                 val sink = current("error $error") ?: return
-                trace("Android error code=$error")
-                val problem = speechProblem(error)
+                val problem = reportError(error)
                 if (Build.VERSION.SDK_INT >= 33 && mode != SegmentMode.None && !ready &&
                     !heardSpeech && !stopping && error == SpeechRecognizer.ERROR_CLIENT) {
                     retrySegmentation(local)
@@ -250,7 +261,7 @@ private class AndroidSpeechAttempt(
                     problem in setOf(SpeechProblem.LanguageUnavailable, SpeechProblem.Network, SpeechProblem.Other)) {
                     localUnavailable()
                 } else {
-                    sink.error(problem)
+                    sink.error(problem, service.takeIf { problem == SpeechProblem.ServicePermission })
                 }
             }
         })
@@ -289,6 +300,7 @@ private class AndroidSpeechAttempt(
         cancelSupportTimeout()
         val current = recognizer
         recognizer = null
+        service = null
         listening = false
         if (current != null) {
             trace("Android destroy recognizer")
@@ -296,11 +308,24 @@ private class AndroidSpeechAttempt(
         }
     }
 
+    private fun reportError(code: Int?): SpeechProblem {
+        val granted = context.hasMicrophonePermission()
+        val problem = speechProblem(code, granted)
+        if (BuildConfig.DEBUG) {
+            val message = "RECORD_AUDIO=$granted code=${code ?: "SecurityException"} " +
+                "service=${service?.packageName ?: "unknown"} branch=$problem"
+            Log.d("ListochekSpeech", message)
+            trace(message)
+        }
+        return problem
+    }
+
     private inline fun safely(fallback: SpeechProblem, operation: () -> Unit) {
         try {
             operation()
         } catch (_: SecurityException) {
-            events?.error(SpeechProblem.PermissionDenied)
+            val problem = reportError(null)
+            events?.error(problem)
         } catch (_: RuntimeException) {
             if (fallback == SpeechProblem.LocalUnavailable) localUnavailable() else events?.error(fallback)
         }
@@ -321,8 +346,23 @@ private fun Bundle?.alternatives(): List<SpeechAlternative> {
     }
 }
 
-private fun speechProblem(error: Int) = when (error) {
-    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> SpeechProblem.PermissionDenied
+// Pin only the configured, visible recognition service for this attempt.
+private fun configuredRecognizer(context: Context): ComponentName? = runCatching {
+    val value = Settings.Secure.getString(context.contentResolver, "voice_recognition_service")
+    val component = value?.let(ComponentName::unflattenFromString) ?: return@runCatching null
+    val intent = Intent(android.speech.RecognitionService.SERVICE_INTERFACE).setPackage(component.packageName)
+    component.takeIf {
+        context.packageManager.queryIntentServices(intent, 0).any { result ->
+            val info = result.serviceInfo
+            info.packageName == component.packageName && info.name == component.className
+        }
+    }
+}.getOrNull()
+
+internal fun speechProblem(error: Int?, granted: Boolean) = when (error) {
+    null -> if (granted) SpeechProblem.Other else SpeechProblem.PermissionDenied
+    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+        if (granted) SpeechProblem.ServicePermission else SpeechProblem.PermissionDenied
     SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
         SpeechProblem.LanguageUnavailable
     SpeechRecognizer.ERROR_NETWORK_TIMEOUT, SpeechRecognizer.ERROR_NETWORK -> SpeechProblem.Network

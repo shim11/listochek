@@ -46,9 +46,10 @@ internal data class ImportConsent(val previous: Profile?, val target: Scope, val
 
 internal enum class Cloud { Synced, Syncing, Offline, Error, Capacity, Invalid, Isolated }
 
-internal fun Profile.confirmedBy(active: Scope?, head: Pending?, list: Long?, catalog: Long?): Boolean =
-    ready && scope == active && head == null && list != null && list >= revision &&
-        catalogCursor >= 0 && catalogCursor >= catalogTarget && catalog != null && catalog >= catalogCursor
+internal fun Profile.confirmedBy(active: Scope?, head: Pending?, list: Long?, catalog: Long?, sets: Long?): Boolean =
+    ready && scope == active && head == null && list == revision &&
+        catalogCursor >= 0 && catalogCursor >= catalogTarget && catalog == catalogCursor &&
+        setsImported && setCursor >= 0 && setCursor >= setTarget && sets == setCursor
 
 internal class SyncCoordinator(context: Context, private val repository: ShoppingListRepository) : DefaultLifecycleObserver {
     private val auth = FirebaseAuth.getInstance()
@@ -75,6 +76,7 @@ internal class SyncCoordinator(context: Context, private val repository: Shoppin
     private var latest: JSONObject? = null
     private var observedRevision: Long? = null
     private var observedCatalog: Long? = null
+    private var observedSets: Long? = null
     private var problem: Cloud? = null
     @Volatile private var confirmed: Scope? = null
     @Volatile private var local: Scope? = null
@@ -114,7 +116,7 @@ internal class SyncCoordinator(context: Context, private val repository: Shoppin
                     head = pending
                     if (!isolated && current != null && local == null && current.uid == auth.currentUser?.uid) local = current.scope
                     if (current != null && current.uid != auth.currentUser?.uid && confirmed == null) problem = Cloud.Isolated
-                    if (current != null && pending == null && current.catalogCursor in 0 until current.catalogTarget && current.scope == active()) wake(current)
+                    if (current != null && pending == null && (current.catalogCursor in 0 until current.catalogTarget || current.setsPending) && current.scope == active()) wake(current)
                     if (pending != null && current != null &&
                         ((changed && pending.failure == null) || recoverable)) {
                         if (current.scope == active()) wake(current)
@@ -177,6 +179,7 @@ internal class SyncCoordinator(context: Context, private val repository: Shoppin
         latest = null
         observedRevision = null
         observedCatalog = null
+        observedSets = null
     }
 
     fun membershipChanged(uid: String, state: FamilyState) {
@@ -300,6 +303,7 @@ internal class SyncCoordinator(context: Context, private val repository: Shoppin
                             latest = null
                             observedRevision = null
                             observedCatalog = null
+                            observedSets = null
                             update()
                         } else {
                             SyncLog.event("snapshot", "revision=${snapshot.optLong("revision")}")
@@ -320,7 +324,7 @@ internal class SyncCoordinator(context: Context, private val repository: Shoppin
             }
         }
         if (store.head()?.let { it.failure == null || it.fullHash != null } == true ||
-            connected.catalogCursor in 0 until connected.catalogTarget) wake(connected)
+            connected.catalogCursor in 0 until connected.catalogTarget || connected.setsPending) wake(connected)
         update()
     }
 
@@ -333,6 +337,7 @@ internal class SyncCoordinator(context: Context, private val repository: Shoppin
                 if (catalogRevision >= 0) engine.observeCatalog(scope, catalogRevision)
                 if (engine.receive(scope, snapshot)) {
                     observedCatalog = catalogRevision
+                    observedSets = snapshot.optLong("setRevision", -1)
                     observedRevision = snapshot.getLong("revision")
                     if (problem == Cloud.Error && catalogRevision >= 0) problem = null
                 }
@@ -364,7 +369,7 @@ internal class SyncCoordinator(context: Context, private val repository: Shoppin
         val start = session
         val current = store.profile() ?: return true
         val pending = store.head()
-        if (pending == null && current.catalogCursor !in 0 until current.catalogTarget) return true
+        if (pending == null && current.catalogCursor !in 0 until current.catalogTarget && !current.setsPending) return true
         if (start != session || isolated) return true
         if (current.importId != id || pending != null && pending.scope != current.scope) return true
         if (pending?.failure != null && pending.fullHash == null) return true
@@ -476,13 +481,14 @@ internal class SyncCoordinator(context: Context, private val repository: Shoppin
             !online -> Cloud.Offline
             problem != null -> problem
             current?.catalogCursor == -1L && observedCatalog == -1L -> Cloud.Error
+            current?.setCursor == -1L && observedRevision != null -> Cloud.Error
             head?.failure?.startsWith("STOP:") == true -> Cloud.Error
             removedRejectedItem && head?.failure?.startsWith("FULL:") == true -> Cloud.Error
             head?.failure?.startsWith("RECOVER:") == true -> Cloud.Syncing
             head?.failure == "FAILED_PRECONDITION" || head?.fullHash != null -> Cloud.Capacity
             head?.failure == "INVALID_ARGUMENT" -> Cloud.Invalid
             head?.failure != null -> Cloud.Error
-            current?.confirmedBy(active(), head, observedRevision, observedCatalog) == true -> Cloud.Synced
+            current?.confirmedBy(active(), head, observedRevision, observedCatalog, observedSets) == true -> Cloud.Synced
             else -> Cloud.Syncing
         }
         if (next != mutableCloud.value) SyncLog.event("cloud", "state=$next")

@@ -44,7 +44,20 @@ internal class Snapshot(context: Context, private val db: ShoppingListDatabase) 
         verifyTables(copy, recoveryTables)
     }
 
-    // Restore the pre-family shared layer only. Personal usage, templates and history remain live.
+    // Restore the templates present before joining this membership.
+    fun detachSets(profile: Profile) {
+        val operationId = "sets-" + profile.importId
+        val local = read(AtomicFile(File(app.noBackupFilesDir, "recovery-$operationId.json")))
+        val expected = header(profile).put("operationId", operationId)
+        for (key in expected.keys()) require(local.get(key) == expected.get(key))
+        verifyTables(local, recoveryTables)
+        val templates = listOf("product_sets", "product_set_items", "product_set_aliases")
+        sql.execSQL("DELETE FROM product_sets")
+        load(local, templates, sql::execSQL)
+        sql.execSQL("DELETE FROM voice_corrections WHERE isSet=1 AND productId NOT IN (SELECT id FROM product_sets)")
+    }
+
+    // Restore the pre-family shared layer only. Personal usage and history remain live.
     fun detachCatalog(profile: Profile) {
         val operationId = "catalog-" + profile.importId
         val local = read(AtomicFile(File(app.noBackupFilesDir, "recovery-$operationId.json")))
@@ -171,7 +184,13 @@ internal class Snapshot(context: Context, private val db: ShoppingListDatabase) 
     private fun load(data: JSONObject, tables: List<String>, insert: (String, Array<Any?>) -> Unit) {
         for (table in tables) {
             val rows = data.getJSONArray(table)
-            val columns = sql.query("SELECT * FROM $table LIMIT 0").use { it.columnNames.joinToString() }
+            // Recovery files made by Room 10 have the original profile columns.
+            val columns = sql.query("SELECT * FROM $table LIMIT 0").use { cursor ->
+                val count = if (table == "sync_profile" && rows.length() > 0) rows.getJSONArray(0).length() - 1
+                    else cursor.columnCount
+                require(count == cursor.columnCount || table == "sync_profile" && count == 11)
+                cursor.columnNames.take(count).joinToString()
+            }
             for (i in 0 until rows.length()) {
                 val row = rows.getJSONArray(i)
                 val values = Array<Any?>(row.length()) { index -> row.get(index).takeUnless { it == JSONObject.NULL } }

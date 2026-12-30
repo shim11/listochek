@@ -45,17 +45,22 @@ class SyncTest {
     }
 
     @Test
-    fun cloudRequiresBothRevisionsAndAnEmptyOutbox() {
+    fun cloudRequiresThreeRevisionsAndAnEmptyOutbox() {
         val profile = Profile(scope.uid, scope.familyId, scope.membershipId, "client", revision = 7,
-            ready = true, catalogCursor = 4, catalogTarget = 4)
-        assertTrue(profile.confirmedBy(scope, null, 7, 4))
-        assertFalse(profile.confirmedBy(scope, null, 6, 4))
-        assertFalse(profile.confirmedBy(scope, null, 7, 3))
-        assertFalse(profile.confirmedBy(scope, null, 7, null))
-        assertFalse(profile.copy(catalogCursor = -1).confirmedBy(scope, null, 7, 4))
-        assertFalse(profile.copy(catalogTarget = 5).confirmedBy(scope, null, 7, 5))
-        assertFalse(profile.confirmedBy(scope, profile.pending(profile.operation("catalog")), 7, 4))
-        assertFalse(profile.confirmedBy(scope.copy(uid = "other"), null, 7, 4))
+            ready = true, catalogCursor = 4, catalogTarget = 4, setsImported = true, setCursor = 8, setTarget = 8)
+        assertFalse(profile.copy(setsImported = false).confirmedBy(scope, null, 7, 4, 8))
+        assertFalse(profile.copy(setTarget = 9).confirmedBy(scope, null, 7, 4, 9))
+        assertFalse(profile.confirmedBy(scope, null, 7, 4, null))
+        assertFalse(profile.confirmedBy(scope, null, 7, 4, 7))
+        assertFalse(profile.confirmedBy(scope, null, 7, 4, 9))
+        assertTrue(profile.confirmedBy(scope, null, 7, 4, 8))
+        assertFalse(profile.confirmedBy(scope, null, 6, 4, 8))
+        assertFalse(profile.confirmedBy(scope, null, 7, 3, 8))
+        assertFalse(profile.confirmedBy(scope, null, 7, null, 8))
+        assertFalse(profile.copy(catalogCursor = -1).confirmedBy(scope, null, 7, 4, 8))
+        assertFalse(profile.copy(catalogTarget = 5).confirmedBy(scope, null, 7, 5, 8))
+        assertFalse(profile.confirmedBy(scope, profile.pending(profile.operation("catalog")), 7, 4, 8))
+        assertFalse(profile.confirmedBy(scope.copy(uid = "other"), null, 7, 4, 8))
     }
 
     @Test
@@ -71,6 +76,77 @@ class SyncTest {
         assertTrue(next.requiresApproval(next.copy(target = scope)))
         assertFalse(next.requiresApproval(next))
         assertFalse(ImportConsent(previous, scope, 2).requiresApproval(null))
+    }
+
+    @Test
+    fun deletedFamilyProductRejectsFrozenPreviewAndDropsPendingCatalogEdit() = runBlocking {
+        open()
+        val repo = ShoppingListRepository(db)
+        val product = "user:" + UUID.randomUUID()
+        val profile = Profile(scope.uid, scope.familyId, scope.membershipId, UUID.randomUUID().toString(),
+            ready = true, catalogCursor = 2, catalogTarget = 3, setsImported = true, setCursor = 1, setTarget = 2)
+        val store = db.syncStore()
+        store.insert(profile)
+        val catalog = db.userCatalogDao()
+        catalog.insert(com.vishnya.listochek.data.local.UserProduct(product, "Тыква"))
+        catalog.save(com.vishnya.listochek.data.local.ProductPreference(product, additions = 3))
+        catalog.insert(com.vishnya.listochek.data.local.UserAlias("овощ", product, "Овощ"))
+        val pending = profile.operation("catalog").put("initial", false).put("changes", JSONArray().put(
+            JSONObject().put("kind", "product").put("id", product).put("name", "Тыква новая")))
+        store.insert(profile.pending(pending))
+        val preview = PurchaseAddition("Тыква", product, sourceSet = SetIngredientSource(
+            UUID.randomUUID().toString(), "Обед", UUID.randomUUID().toString(), false))
+        val page = JSONObject().put("revision", 3).put("events", JSONArray().put(
+            JSONObject().put("kind", "delete").put("id", product)))
+        db.withTransaction {
+            CatalogPages(repo).apply(profile, JSONObject().put("protocol", 3).put("revision", 3)
+                .put("pages", JSONArray().put(page)))
+        }
+        assertNull(catalog.findProduct(product))
+        assertTrue(catalog.aliases().isEmpty())
+        assertTrue(catalog.preferences().isEmpty())
+        assertTrue(store.queue().isEmpty())
+        val result = repo.addPurchases(listOf(preview)) as PurchaseGroupResult.Conflict
+        assertTrue(result.unavailable)
+        assertTrue(db.shoppingItemDao().itemsToClear(false).isEmpty())
+        assertTrue(store.queue().isEmpty())
+    }
+
+    @Test
+    fun migrateTenKeepsProfileOutboxAndTemplates() = runBlocking {
+        val assets = InstrumentationRegistry.getInstrumentation().context.assets
+        val schema = assets.open("${ShoppingListDatabase::class.java.name}/10.json").bufferedReader().use { it.readText() }
+        val metadata = JSONObject(schema).getJSONObject("database")
+        context.getDatabasePath(name).parentFile?.mkdirs()
+        SQLiteDatabase.openOrCreateDatabase(context.getDatabasePath(name), null).use { sql ->
+            for (entity in metadata.getJSONArray("entities").objects()) {
+                val table = entity.getString("tableName")
+                sql.execSQL(entity.getString("createSql").replace("${'$'}{TABLE_NAME}", table))
+                for (index in entity.optJSONArray("indices")?.objects().orEmpty()) {
+                    sql.execSQL(index.getString("createSql").replace("${'$'}{TABLE_NAME}", table))
+                }
+            }
+            val setup = metadata.getJSONArray("setupQueries")
+            for (i in 0 until setup.length()) sql.execSQL(setup.getString(i))
+            sql.execSQL("INSERT INTO sync_profile VALUES ('alice','family','membership','client',7,1,4,1,5,3,5)")
+            sql.execSQL("INSERT INTO sync_outbox VALUES ('op','alice','family','membership','{}',2,100,NULL,0,NULL,1)")
+            sql.execSQL("INSERT INTO product_sets VALUES ('s','Обед','обед',1,2)")
+            sql.execSQL("INSERT INTO product_set_items VALUES ('i','s','b0001','Чай','1','л','горячий',0)")
+            sql.execSQL("INSERT INTO product_set_aliases VALUES ('a','s','Чаепитие','чаепитие')")
+            sql.version = 10
+        }
+        open()
+        val profile = db.syncStore().profile()!!
+        assertEquals(7L, profile.revision)
+        assertEquals(4L, profile.sequence)
+        assertEquals(5L, profile.catalogCursor)
+        assertEquals(3L, profile.catalogSequence)
+        assertEquals(-1L, profile.setCursor)
+        assertFalse(profile.setsImported)
+        assertEquals(2, db.syncStore().head()!!.attempts)
+        val set = db.productSetDao().all().single()
+        assertEquals("горячий", set.ingredients.single().note)
+        assertEquals("Чаепитие", set.aliases.single().name)
     }
 
     @Test

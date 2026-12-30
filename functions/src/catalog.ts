@@ -4,17 +4,17 @@ import { join } from "node:path";
 import { DocumentReference, Transaction } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
 
-const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const userId = /^user:[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+export const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+export const userId = /^user:[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 function ids(file: string) {
   return readFileSync(join(__dirname, "../catalog", file + ".tsv"), "utf8").split(/\r?\n/)
     .filter(line => line && !line.startsWith("#")).map(line => line.split("\t")[0]);
 }
-const products = new Set([...ids("base"), ...ids("il")]);
+export const products = new Set([...ids("base"), ...ids("il")]);
 const categories = new Set(ids("categories"));
-const key = (name: string) => name.normalize("NFC").replace(/[\s\p{Z}\u0085]+/gu, " ")
+export const key = (name: string) => name.normalize("NFC").replace(/[\s\p{Z}\u0085]+/gu, " ")
   .trim().toLowerCase().normalize("NFC");
-const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 type Change = {
   kind: "product" | "category" | "preference" | "alias";
@@ -27,17 +27,17 @@ type Request = {
   familyId: string; membershipId: string; clientId: string;
   after?: number; sequence?: number; operationId?: string; initial?: boolean; changes?: Change[];
 };
-type RecordData = { name?: string | null; category?: string | null; redirect?: string };
-type Event = Change & { from?: string };
+type RecordData = { deleted?: boolean; name?: string | null; category?: string | null; redirect?: string };
+type Event = (Change & { from?: string }) | { kind: "delete"; id: string; from?: string };
 function invalid(): never {
   throw new HttpsError("invalid-argument", "Invalid catalog request");
 }
-function fields(value: object, required: string[], optional: string[] = []) {
+export function fields(value: object, required: string[], optional: string[] = []) {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
       required.some(k => !Object.hasOwn(value, k)) ||
       Object.keys(value).some(k => !required.includes(k) && !optional.includes(k))) invalid();
 }
-function label(name: unknown) {
+export function label(name: unknown) {
   if (typeof name !== "string" || !key(name) || name.length > 120 || /[\p{Cc}\p{Cs}]/u.test(name)) invalid();
 }
 export function validateCatalog(data: Request) {
@@ -135,6 +135,10 @@ export async function catalogExchange(tx: Transaction, family: DocumentReference
     let id = await resolve(type, original);
     const path = type + "-" + id;
     const current = await read(path);
+    if (current.deleted) {
+      events.push({kind:"delete", id, ...(original !== id ? {from:original} : {})});
+      continue;
+    }
     if (kind === "product" || kind === "category") {
       const index = type + "-name-" + hash(key(name!));
       const owner = (await read(index)).redirect;

@@ -28,7 +28,7 @@ internal class FamilyCatalog(
         runCatching { "user:" + UUID.fromString(id.removePrefix("user:")) }.getOrNull() == id
 
     suspend fun resolve(
-        item: JSONObject, previous: ShoppingItemEntity?, historical: Boolean = false,
+        item: JSONObject, previous: ShoppingItemEntity?, historical: Boolean = false, fromServer: Boolean = true,
     ): ShoppingItemEntity {
         val local = current()
         val row = item.decode(previous)
@@ -42,7 +42,7 @@ internal class FamilyCatalog(
             catalogEnabled -> {
                 // A list snapshot can precede its catalog page. Only a legacy
                 // list writer with a valid ID and no missing pages may seed a product.
-                if (!historical && !catalogPending && validUserId(remoteId) &&
+                if (fromServer && !historical && !catalogPending && validUserId(remoteId) &&
                     local.inputOwners(row.displayName).isEmpty() && catalog.findProduct(remoteId) == null) {
                     catalog.insert(UserProduct(remoteId, row.displayName))
                     created = true

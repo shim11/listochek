@@ -170,6 +170,8 @@ internal fun ShoppingListScreen(
     inbox: com.vishnya.listochek.family.InvitationInbox,
 ) {
     var showFamily by rememberSaveable { mutableStateOf(false) }
+    var showCatalog by rememberSaveable { mutableStateOf(false) }
+    val familyDeletion by viewModel.familyDeletion.collectAsStateWithLifecycle()
     val historyOpen by viewModel.historyOpen.collectAsStateWithLifecycle()
     var showAppearance by rememberSaveable { mutableStateOf(false) }
     var showVoiceSettings by rememberSaveable { mutableStateOf(false) }
@@ -319,6 +321,15 @@ internal fun ShoppingListScreen(
                                     keyboard?.hide()
                                     onInterruptVoice()
                                     showProductSets = true
+                                },
+                            )
+                            if (catalog?.family == true) DropdownMenuItem(
+                                text = { Text(stringResource(R.string.family_catalog)) },
+                                onClick = {
+                                    showMenu = false
+                                    keyboard?.hide()
+                                    onInterruptVoice()
+                                    showCatalog = true
                                 },
                             )
                             DropdownMenuItem(
@@ -494,6 +505,37 @@ internal fun ShoppingListScreen(
                     editingSet, catalog, viewModel, speech, voiceOptions, onMicrophone, onInterruptVoice, onAppSettings,
                 )
             }
+        }
+    }
+    if (showCatalog) {
+        val products = remember(catalog) { catalog?.userProducts().orEmpty() }
+        AlertDialog(
+            onDismissRequest = { showCatalog = false },
+            title = { Text(stringResource(R.string.family_catalog)) },
+            text = {
+                androidx.compose.foundation.lazy.LazyColumn {
+                    if (products.isEmpty()) item { Text(stringResource(R.string.family_catalog_empty)) }
+                    items(products.size, key = { products[it].first }) { index ->
+                        val (id, name) = products[index]
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(name, Modifier.weight(1f))
+                            IconButton(onClick = {
+                                showCatalog = false
+                                viewModel.requestFamilyDeletion(id)
+                            }) {
+                                ShoppingListIcon(ListIcon.Delete, stringResource(R.string.delete_catalog_title, name))
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showCatalog = false }) { Text(stringResource(R.string.done_appearance)) } },
+        )
+    }
+    familyDeletion?.let { deletion ->
+        CatalogDeletionDialog(deletion, viewModel::closeFamilyDeletion, viewModel::confirmFamilyDeletion) {
+            viewModel.closeFamilyDeletion()
+            showProductSets = true
         }
     }
     infoPage?.let { AppInfoDialog(it, version) { infoPage = null } }

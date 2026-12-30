@@ -743,6 +743,17 @@ internal fun ShoppingItemEditor(
         )
     }
     state.catalogDeletion?.let { deletion ->
+        CatalogDeletionDialog(deletion, onCancelCatalogDeletion, onConfirmCatalogDeletion, onOpenDependentSets)
+    }
+}
+
+@Composable
+internal fun CatalogDeletionDialog(
+    deletion: com.vishnya.listochek.data.CatalogDeletion,
+    onCancelCatalogDeletion: () -> Unit,
+    onConfirmCatalogDeletion: () -> Unit,
+    onOpenDependentSets: (() -> Unit)? = null,
+) {
         AlertDialog(
             onDismissRequest = onCancelCatalogDeletion,
             title = { Text(stringResource(R.string.delete_catalog_title, deletion.name)) },
@@ -751,31 +762,31 @@ internal fun ShoppingItemEditor(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    if (deletion.family) {
+                    if (deletion.family && !deletion.sharedSets) {
                         Text(stringResource(R.string.family_catalog_delete_blocked))
                     } else if (deletion.affectedSets.isEmpty()) {
-                        if (deletion.hasActive) Text(stringResource(R.string.delete_catalog_active))
-                        if (deletion.hasPurchased) Text(stringResource(R.string.delete_catalog_purchased))
-                        Text(stringResource(R.string.delete_catalog_knowledge))
+                        if (deletion.hasActive && !deletion.family) Text(stringResource(R.string.delete_catalog_active))
+                        if (deletion.hasPurchased && !deletion.family) Text(stringResource(R.string.delete_catalog_purchased))
+                        if (!deletion.family) Text(stringResource(R.string.delete_catalog_knowledge))
+                        else Text(stringResource(if (deletion.canDelete) R.string.family_delete_check else R.string.family_delete_purchases))
                     } else Text(stringResource(R.string.set_catalog_dependency, deletion.affectedSets.joinToString(", ")))
                 }
             },
             dismissButton = {
                 TextButton(onClick = onCancelCatalogDeletion) {
-                    Text(stringResource(if (!deletion.family && deletion.affectedSets.isEmpty()) R.string.cancel else R.string.done_appearance))
+                    Text(stringResource(if (deletion.canDelete) R.string.cancel else R.string.done_appearance))
                 }
             },
             confirmButton = {
-                if (!deletion.family && deletion.affectedSets.isEmpty()) TextButton(
+                if (deletion.canDelete) TextButton(
                     onClick = onConfirmCatalogDeletion,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) { Text(stringResource(R.string.delete_confirm)) }
-                else if (!deletion.family && onOpenDependentSets != null) TextButton(onClick = onOpenDependentSets) {
+                else if (deletion.affectedSets.isNotEmpty() && onOpenDependentSets != null) TextButton(onClick = onOpenDependentSets) {
                     Text(stringResource(R.string.product_sets))
                 }
             },
         )
-    }
 }
 
 @Composable

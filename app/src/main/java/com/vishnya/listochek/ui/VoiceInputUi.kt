@@ -74,19 +74,10 @@ internal fun MicrophoneButton(state: SpeechState, enabled: Boolean, onClick: (Bo
     val description = stringResource(if (active) R.string.voice_stop else R.string.voice_start)
     val longLabel = stringResource(R.string.voice_dictate)
     val status = stringResource(phaseLabel(state.phase))
-    val container = when (state.phase) {
-        SpeechPhase.Listening -> scheme.primaryContainer
-        SpeechPhase.Dictating -> scheme.tertiaryContainer
-        SpeechPhase.Preparing, SpeechPhase.Processing, SpeechPhase.Restarting, SpeechPhase.Finishing -> scheme.secondaryContainer
-        SpeechPhase.Failed -> scheme.errorContainer
-        SpeechPhase.Idle -> scheme.surfaceContainerHighest
-    }
-    val iconColor = when (state.phase) {
-        SpeechPhase.Listening -> scheme.onPrimaryContainer
-        SpeechPhase.Dictating -> scheme.onTertiaryContainer
-        SpeechPhase.Preparing, SpeechPhase.Processing, SpeechPhase.Restarting, SpeechPhase.Finishing -> scheme.onSecondaryContainer
-        SpeechPhase.Failed -> scheme.onErrorContainer
-        SpeechPhase.Idle -> scheme.onSurface
+    val (container, iconColor) = when {
+        state.phase.acceptsSpeech -> scheme.errorContainer to scheme.onErrorContainer
+        active -> scheme.secondaryContainer to scheme.onSecondaryContainer
+        else -> scheme.surfaceContainerHighest to scheme.onSurface
     }
     Box(
         Modifier.size(48.dp).clip(CircleShape).background(container)
@@ -161,6 +152,7 @@ private fun phaseLabel(phase: SpeechPhase) = when (phase) {
 private fun problemLabel(error: SpeechProblem) = when (error) {
     SpeechProblem.PermissionDenied -> R.string.voice_permission_denied
     SpeechProblem.PermissionBlocked -> R.string.voice_permission_blocked
+    SpeechProblem.ServicePermission -> R.string.voice_service_permission_title
     SpeechProblem.ServiceMissing -> R.string.voice_service_missing
     SpeechProblem.LocalUnavailable -> R.string.voice_local_unavailable
     SpeechProblem.LanguageUnavailable -> R.string.voice_language_unavailable

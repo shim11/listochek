@@ -12,6 +12,10 @@ import com.vishnya.listochek.data.local.ProductSetItem
 import com.vishnya.listochek.data.local.ProductSetTemplate
 import androidx.room.withTransaction
 import com.vishnya.listochek.data.sync.capture
+import com.vishnya.listochek.data.sync.enqueueSet
+import com.vishnya.listochek.data.sync.withPreviousName
+import com.vishnya.listochek.data.sync.overlay
+import com.vishnya.listochek.data.sync.setChange
 import com.vishnya.listochek.data.sync.encode
 import com.vishnya.listochek.data.sync.addedId
 import com.vishnya.listochek.data.sync.operation
@@ -79,7 +83,10 @@ internal data class CatalogDeletion(
     val hasPurchased: Boolean,
     val affectedSets: List<String> = emptyList(),
     val family: Boolean = false,
-)
+    val sharedSets: Boolean = false,
+) {
+    val canDelete get() = affectedSets.isEmpty() && (!family || sharedSets && !hasActive && !hasPurchased)
+}
 
 internal data class SheetSelection(
     val client: String,
@@ -108,12 +115,16 @@ internal class ShoppingListRepository(
 
     fun observeProductSets(): Flow<List<ProductSetTemplate>> = sets.observeAll()
 
-    suspend fun deleteProductSet(id: String) = database.withTransaction {
+    fun setNotice() = database.syncStore().observeProfile().map { it?.setsImported == true && it.setNotice }
+
+    suspend fun consumeSetNotice() = database.syncStore().consumeSetNotice() == 1
+
+    suspend fun deleteProductSet(id: String) = changeItems(trackSets = true) {
         corrections.deleteForSet(id)
         sets.delete(id)
     }
 
-    suspend fun saveProductSet(draft: ProductSetDraft): ProductSetSaveResult {
+    suspend fun saveProductSet(draft: ProductSetDraft, original: ProductSetDraft? = null): ProductSetSaveResult {
         val name = cleanItemName(draft.name)
         val labels = listOf(name) + draft.aliases.map(::cleanItemName).filter(String::isNotEmpty)
         if (name.isEmpty() || draft.ingredients.isEmpty() || draft.ingredients.any { !it.row.valid }) {
@@ -121,14 +132,31 @@ internal class ShoppingListRepository(
         }
         initialize()
         return try {
-            changeItems {
+            changeItems(trackSets = true) {
                 val templates = sets.all()
                 val previous = templates.find { it.set.id == draft.id }
-                if (draft.id != null && previous == null) return@changeItems ProductSetSaveResult.Invalid
-                val occupied = templates.filter { it.set.id != draft.id }.flatMap {
-                    listOf(it.set.nameKey) + it.aliases.map(ProductSetAlias::nameKey)
-                }.toMutableSet()
-                labels.firstOrNull { !occupied.add(itemNameKey(it)) }?.let {
+                val family = database.syncStore().profile()?.let { it.setCursor >= 0 } == true
+                if (draft.id != null && previous == null) return@changeItems ProductSetSaveResult.Deleted
+                val baseline = original?.takeIf { family && it.id == draft.id && previous != null }
+                val originalItems = baseline?.ingredients.orEmpty().associateBy { it.id }
+                if (draft.ingredients.any { it.id in originalItems && previous?.items?.none { old -> old.id == it.id } == true })
+                    return@changeItems ProductSetSaveResult.Deleted
+                val others = templates.filter { it.set.id != draft.id }
+                val occupied = mutableSetOf<String>()
+                if (family) {
+                    if (baseline?.name != draft.name && others.any { it.set.nameKey == itemNameKey(name) })
+                        return@changeItems ProductSetSaveResult.NameConflict(name)
+                } else {
+                    for (other in others) {
+                        occupied += other.set.nameKey
+                        occupied += other.aliases.map(ProductSetAlias::nameKey)
+                    }
+                }
+                val promoted = previous?.aliases?.find { it.nameKey == itemNameKey(name) }
+                val checked = if (promoted == null) labels else labels.filterIndexed { index, label ->
+                    index == 0 || itemNameKey(label) != promoted.nameKey
+                }
+                checked.firstOrNull { !occupied.add(itemNameKey(it)) }?.let {
                     return@changeItems ProductSetSaveResult.NameConflict(it)
                 }
                 val catalog = catalog()
@@ -141,10 +169,12 @@ internal class ShoppingListRepository(
                     val addition = row.toAddition()
                     val label = cleanItemName(addition.name)
                     val key = itemNameKey(label)
-                    val productId = addition.productId?.takeIf(catalog::containsProduct)
-                        ?: if (addition.useOwnName) null else catalog.resolve(label)
-                    if (addition.productId != null && productId != addition.productId) {
-                        throw PurchaseConflict(PurchaseGroupResult.Conflict(label))
+                    val productId = if (addition.productId != null) {
+                        val canonical = database.syncStore().redirect(addition.productId) ?: addition.productId
+                        canonical.takeIf(catalog::containsProduct)
+                    } else if (addition.useOwnName) null else catalog.resolve(label)
+                    if (addition.productId != null && productId == null) {
+                        throw PurchaseConflict(PurchaseGroupResult.Conflict(label, unavailable = true))
                     }
                     val selected = productId ?: newProducts.getOrPut(key) { newProduct(label) }
                     if (category != null) {
@@ -184,22 +214,59 @@ internal class ShoppingListRepository(
                         corrections.save(VoiceCorrection(request.language, spellingKey, cleanItemName(request.spelling),
                             selected, now, UUID.randomUUID().toString()))
                     }
-                    ProductSetItem(ingredientId, id, selected, label, addition.quantity, addition.unit, addition.note, index)
+                    val existing = previous?.items?.find { it.id == ingredientId }
+                    val old = originalItems[ingredientId]?.row?.toAddition()
+                    val replace = family && existing != null && existing.productId != selected
+                    val itemId = if (replace) UUID.randomUUID().toString() else ingredientId
+                    val item = ProductSetItem(itemId, id, selected, label, addition.quantity, addition.unit, addition.note, index)
+                    if (existing == null || old == null || replace) item else item.copy(
+                        name = if (old.name == addition.name) existing.name else label,
+                        quantity = if (old.quantity == addition.quantity) existing.quantity else addition.quantity,
+                        unit = if (old.unit == addition.unit) existing.unit else addition.unit,
+                        note = if (old.note == addition.note) existing.note else addition.note,
+                    )
                 }
-                sets.save(ProductSet(id, name, itemNameKey(name), previous?.set?.createdAt ?: now, now))
-                sets.clearItems(id)
-                sets.clearAliases(id)
-                sets.insertItems(items)
-                sets.insertAliases(labels.drop(1).map { alias ->
+                val aliases = checked.drop(1).map { alias ->
                     val key = itemNameKey(alias)
                     val aliasId = previous?.aliases?.find { it.nameKey == key }?.id ?: UUID.randomUUID().toString()
                     ProductSetAlias(aliasId, id, alias, key)
-                })
+                }
+                val template = ProductSetTemplate(
+                    ProductSet(id, name, itemNameKey(name), previous?.set?.createdAt ?: now, now), items, aliases,
+                )
+                val editedSet = if (baseline != null && previous != null) {
+                    val oldKeys = baseline.aliases.map(::itemNameKey).toSet()
+                    val oldIds = originalItems.keys
+                    val base = previous.copy(
+                        items = baseline.ingredients.mapNotNull { row -> previous.items.find { it.id == row.id } }
+                            .mapIndexed { index, item -> item.copy(position = index) },
+                        aliases = previous.aliases.filter { it.nameKey in oldKeys },
+                    )
+                    val edited = template.copy(
+                        set = if (baseline.name == draft.name) previous.set else template.set,
+                        aliases = aliases.filter { it.nameKey !in oldKeys || base.aliases.any { old -> old.nameKey == it.nameKey } },
+                    )
+                    val change = setChange(base, edited)
+                    if (change != null && baseline.ingredients.map { it.id } != edited.ingredients.map { it.id })
+                        change.put("order", JSONArray(edited.ingredients.map { it.id }))
+                    if (change == null) previous else previous.overlay(change)
+                } else template
+                val merged = if (previous == null) editedSet else
+                    editedSet.withPreviousName(previous.set, UUID.randomUUID().toString())
+                if (family && templates.any { it.set.id != id && it.set.nameKey == merged.set.nameKey })
+                    throw PurchaseConflict(PurchaseGroupResult.Conflict(merged.set.name))
+                sets.save(merged.set.copy(updatedAt = now))
+                sets.clearItems(id)
+                sets.clearAliases(id)
+                sets.insertItems(merged.ingredients)
+                sets.insertAliases(merged.aliases)
                 ProductSetSaveResult.Saved
             }
         } catch (conflict: PurchaseConflict) {
             when (val result = conflict.result) {
                 is PurchaseGroupResult.CorrectionConflict -> ProductSetSaveResult.CorrectionConflict(result.spelling)
+                is PurchaseGroupResult.Conflict -> if (result.unavailable) ProductSetSaveResult.Unavailable
+                    else ProductSetSaveResult.Invalid
                 else -> ProductSetSaveResult.Invalid
             }
         }
@@ -262,7 +329,7 @@ internal class ShoppingListRepository(
             current
         }
 
-    private suspend fun <T> changeItems(block: suspend () -> T): T {
+    private suspend fun <T> changeItems(trackSets: Boolean = false, block: suspend () -> T): T {
         val started = com.vishnya.listochek.data.sync.SyncLog.now()
         val result = database.withTransaction {
             val store = database.syncStore()
@@ -270,11 +337,25 @@ internal class ShoppingListRepository(
             check(database.syncScope() == profile.scope)
             val before = dao.itemsToClear(false)
             val shared = if (profile.catalogCursor >= 0) CatalogChanges.read(catalogDao) else null
+            val oldSets = if (trackSets && profile.setCursor >= 0) sets.all().associateBy { it.set.id } else null
             val value = block()
             check(database.syncScope() == profile.scope)
             val after = dao.itemsToClear(false)
             if (after.size > 200 && after.size > before.size) throw FamilyListFull()
-            if (shared != null) CatalogChanges.read(catalogDao).enqueue(store, profile, shared)
+            val newSets = oldSets?.let { sets.all().associateBy { it.set.id } }
+            val required = newSets?.values.orEmpty().flatMap { it.items }.map { it.productId }.toSet()
+            if (shared != null) CatalogChanges.read(catalogDao).enqueue(store, profile, shared, required = required)
+            if (oldSets != null && newSets != null) {
+                for (id in oldSets.keys + newSets.keys) {
+                    val beforeSet = oldSets[id]
+                    val afterSet = newSets[id]
+                    val change = setChange(beforeSet, afterSet) ?: continue
+                    val aliasId = if (beforeSet != null && afterSet != null && beforeSet.set.nameKey != afterSet.set.nameKey) {
+                        afterSet.aliases.firstOrNull { it.nameKey == beforeSet.set.nameKey && it !in beforeSet.aliases }?.id
+                    } else null
+                    store.enqueueSet(profile, change, aliasId)
+                }
+            }
             val catalog = catalog()
             val current = if (shared != null) reconcileNames(catalog, after) else after
             store.capture(profile, catalog, before, current)
@@ -400,16 +481,19 @@ internal class ShoppingListRepository(
                 for ((index, addition) in additions.withIndex()) {
                     val name = cleanItemName(addition.name)
                     require(name.isNotEmpty())
-                    val selected = addition.productId?.takeIf(catalog::containsProduct)
+                    val canonical = addition.productId?.let { database.syncStore().redirect(it) ?: it }
+                    val selected = canonical?.takeIf(catalog::containsProduct)
                     val owners = catalog.inputOwners(name)
                     val learned = addition.appliedCorrection
                     if (learned != null && (!learned.isSet && catalog.inputOwners(learned.spelling).isNotEmpty() ||
                             corrections.get(learned.language, learned.spellingKey) != learned)) {
                         throw PurchaseConflict(PurchaseGroupResult.Conflict(learned.spelling))
                     }
-                    if (addition.history == null && addition.sourceSet != null && templates.none { it.set.id == addition.sourceSet.id }) {
+                    if (!catalog.family && addition.history == null && addition.sourceSet != null && templates.none { it.set.id == addition.sourceSet.id }) {
                         throw PurchaseConflict(PurchaseGroupResult.Conflict(addition.sourceSet.name))
                     }
+                    if (addition.history == null && addition.sourceSet != null && addition.productId != null && selected == null)
+                        throw PurchaseConflict(PurchaseGroupResult.Conflict(name, unavailable = true))
                     if (addition.history == null && !keepSuggestionLabel &&
                         (addition.productId != null && selected == null ||
                             addition.useOwnName && owners.size == 1 ||
@@ -944,8 +1028,9 @@ internal class ShoppingListRepository(
             val product = catalogDao.findProduct(productId) ?: return@changeItems null
             val name = catalog().preferredUserName(productId) ?: product.name
             val linked = dao.itemsForProduct(productId)
+            val profile = database.syncStore().profile()
             CatalogDeletion(productId, name, linked.any { !it.isPurchased }, linked.any { it.isPurchased },
-                sets.usingProduct(productId).map { it.name }, database.syncStore().profile() != null)
+                sets.usingProduct(productId).map { it.name }, profile != null, profile?.setsImported == true)
         }
     }
 
@@ -955,8 +1040,13 @@ internal class ShoppingListRepository(
             if (catalogDao.findProduct(productId) == null || sets.usingProduct(productId).isNotEmpty()) {
                 return@changeItems false
             }
-            if (database.syncStore().profile() != null)
-                return@changeItems false
+            val store = database.syncStore()
+            val profile = store.profile()
+            if (profile != null) {
+                if (!profile.setsImported || dao.itemsForProduct(productId).isNotEmpty()) return@changeItems false
+                store.enqueueSet(profile, JSONObject().put("kind", "removeProduct").put("id", productId))
+                return@changeItems true
+            }
             dao.deleteForProduct(productId)
             catalogDao.deleteAliases(productId)
             corrections.deleteForProduct(productId)

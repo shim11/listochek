@@ -12,6 +12,9 @@ import com.vishnya.listochek.data.local.*
 import com.vishnya.listochek.data.catalog.CatalogEdits
 import com.vishnya.listochek.data.catalog.CategoryChoice
 import com.vishnya.listochek.data.input.PurchaseMatcher
+import com.vishnya.listochek.data.input.PurchaseDraftRow
+import com.vishnya.listochek.data.input.SetMatch
+import com.vishnya.listochek.data.input.ingredientRows
 import com.vishnya.listochek.data.sync.*
 import java.io.IOException
 import java.util.UUID
@@ -57,9 +60,19 @@ class FirebaseExchangeTest {
         var loseReply = false
         var loseProof = false
         var loseCatalog = false
+        var loseSets = false
         val conflicts = mutableListOf<SyncConflict>()
         var now = 1000L
         private val transport = object : SyncProvider by provider {
+            override suspend fun sets(profile: Profile, operation: JSONObject?): JSONObject? {
+                val reply = provider.sets(profile, operation)
+                if (loseSets && operation != null) {
+                    loseSets = false
+                    throw IOException("sets reply lost")
+                }
+                return reply
+            }
+
             override suspend fun catalog(profile: Profile, operation: JSONObject?): JSONObject? {
                 val reply = provider.catalog(profile, operation)
                 if (operation != null && loseCatalog) {
@@ -122,7 +135,7 @@ class FirebaseExchangeTest {
         suspend fun send() {
             while (true) {
                 val current = db.syncStore().profile()!!
-                if (db.syncStore().head() == null && current.catalogCursor == current.catalogTarget) break
+                if (db.syncStore().head() == null && current.catalogCursor == current.catalogTarget && !current.setsPending) break
                 assertEquals(Delivery.Sent, engine.deliver())
             }
         }
@@ -153,6 +166,127 @@ class FirebaseExchangeTest {
     }
 
     @Test
+    fun sharedSetsSurviveLostRepliesAndMergeOpenDrafts() = runBlocking {
+        assumeTrue(BuildConfig.DEMO)
+        check(FirebaseApp.getInstance().options.projectId == "demo-listochek")
+        val host = BuildConfig::class.java.getField("EMULATOR_HOST").get(null) as String
+        val a = Client(host)
+        val b = Client(host)
+        try {
+            withTimeout(120000) {
+                a.auth.signInAnonymously().await()
+                b.auth.signInAnonymously().await()
+                val family = a.family("create", "epoch" to "").getJSONObject("family")
+                fun draft(name: String, alias: String, quantity: String) = ProductSetDraft(
+                    name = name, aliases = listOf(alias), ingredients = listOf(
+                        IngredientDraft(PurchaseDraftRow("Тыква", "Тыква", quantity, "кг", templateIngredient = true)),
+                    ),
+                )
+                assertEquals(ProductSetSaveResult.Saved, a.repo.saveProductSet(draft("Жужка","Ужин","1")))
+                assertEquals(ProductSetSaveResult.Saved, b.repo.saveProductSet(draft("жужка","Суп","1")))
+                assertEquals(ProductSetSaveResult.Saved, b.repo.saveProductSet(draft("Жужка (2)","Осень","2")))
+                assertEquals(ProductSetSaveResult.Saved, b.repo.saveProductSet(draft("Каша","Завтрак","3")))
+                assertEquals(ProductSetSaveResult.Saved, a.repo.saveProductSet(draft("Каша","Утро","4")))
+                a.connect(family)
+                val ticket = a.family("invite", "membershipId" to a.scope!!.membershipId,
+                    "revision" to family.getLong("revision")).getJSONObject("invitation").getString("token")
+                val preview = b.family("preview", "token" to ticket).getJSONObject("preview")
+                b.connect(b.family("accept", "token" to ticket, "epoch" to "",
+                    "name" to preview.getString("name"), "inviter" to preview.getString("inviter"),
+                    "memberCount" to preview.getInt("memberCount")).getJSONObject("family"))
+                suspend fun Client.pull(other: Client) {
+                    val profile = other.db.syncStore().profile()!!
+                    engine.observeCatalog(scope!!, profile.catalogCursor)
+                    engine.observeSets(scope!!, profile.setCursor)
+                    send()
+                }
+                val setId = a.db.productSetDao().all().single { it.set.name == "Жужка" }.set.id
+                suspend fun Client.template() = db.productSetDao().all().single { it.set.id == setId }
+                a.pull(b)
+                assertTrue(b.db.productSetDao().all().any { it.set.name == "Каша (2)" })
+                b.reopen()
+                assertTrue(b.repo.consumeSetNotice())
+                assertFalse(b.repo.consumeSetNotice())
+                assertEquals(setOf("Ужин","Суп"), a.template().aliases.map { it.name }.toSet())
+                assertEquals(a.template().set.id, b.template().set.id)
+                assertEquals(a.template().items.single().productId, b.template().items.single().productId)
+                val original = ProductSetDraft(a.template())
+                val frozen = SetMatch(a.template()).ingredientRows(emptyList()).single()
+                val other = ProductSetDraft(b.template())
+                val modified = other.copy(ingredients = other.ingredients.map { it.copy(row = it.row.copy(note = "свежая")) },
+                    aliases = other.aliases + "Тыквенный суп")
+                assertEquals(ProductSetSaveResult.Saved, b.repo.saveProductSet(modified, other))
+                b.send()
+                a.pull(b)
+                assertEquals("", frozen.note)
+                assertEquals("свежая", a.template().items.single().note)
+                val updated = original.copy(ingredients = original.ingredients.map { it.copy(row = it.row.copy(quantity = "2")) })
+                assertEquals(ProductSetSaveResult.Saved, a.repo.saveProductSet(updated, original))
+                a.loseSets = true
+                assertEquals(Delivery.Waiting, a.engine.deliver())
+                val queue = a.db.syncStore().queue()
+                a.reopen()
+                assertEquals(queue, a.db.syncStore().queue())
+                a.now += 1000
+                a.send()
+                b.pull(a)
+                assertEquals("2", b.template().items.single().quantity)
+                assertEquals("свежая", b.template().items.single().note)
+                assertTrue(b.template().aliases.any { it.name == "Тыквенный суп" })
+                suspend fun Client.rename(name: String) {
+                    val current = ProductSetDraft(template())
+                    assertEquals(ProductSetSaveResult.Saved, repo.saveProductSet(current.copy(name = name), current))
+                }
+                a.rename("Густой суп")
+                a.rename("Тыквенный обед")
+                assertTrue(a.template().aliases.any { it.name == "Густой суп" })
+                assertTrue(a.db.syncStore().queue().all {
+                    JSONObject(it.payload).getJSONObject("change").getJSONArray("aliases").length() == 0
+                })
+                b.rename("Суп дня")
+                b.send()
+                a.loseSets = true
+                assertEquals(Delivery.Waiting, a.engine.deliver())
+                a.reopen()
+                a.now += 1000
+                a.send()
+                b.pull(a)
+                val expected = setOf("Ужин", "Суп", "Тыквенный суп", "Жужка", "Суп дня", "Густой суп")
+                for (client in listOf(a, b)) {
+                    val result = client.template()
+                    assertEquals("Тыквенный обед", result.set.name)
+                    assertEquals(expected, result.aliases.map { it.name }.toSet())
+                    assertEquals(expected.size, result.aliases.size)
+                    assertEquals("2", result.items.single().quantity)
+                }
+                a.rename("Свободное имя")
+                val otherSet = b.db.productSetDao().all().first { it.set.id != setId }
+                val otherDraft = ProductSetDraft(otherSet)
+                assertEquals(ProductSetSaveResult.Saved, b.repo.saveProductSet(
+                    otherDraft.copy(name = "Свободное имя"), otherDraft))
+                b.send()
+                a.send()
+                b.pull(a)
+                assertEquals("Тыквенный обед", a.template().set.name)
+                assertEquals(expected, a.template().aliases.map { it.name }.toSet())
+                assertTrue(a.repo.addPurchases(listOf(frozen.toAddition())) is PurchaseGroupResult.Saved)
+                a.send()
+                assertEquals("1", a.rows().single().quantity)
+                b.repo.deleteProductSet(b.template().set.id)
+                b.send()
+                a.pull(b)
+                assertEquals(ProductSetSaveResult.Deleted, a.repo.saveProductSet(updated, original))
+                assertEquals("1", a.rows().single().quantity)
+                assertTrue(a.db.productSetDao().all().none { it.set.id == original.id })
+                assertTrue(a.db.syncStore().queue().isEmpty())
+            }
+        } finally {
+            a.close()
+            b.close()
+        }
+    }
+
+    @Test
     fun familyCatalogMergesReferencesAndRetriesWithoutSendingPersonalData() = runBlocking {
         assumeTrue(BuildConfig.DEMO)
         check(FirebaseApp.getInstance().options.projectId == "demo-listochek")
@@ -175,8 +309,9 @@ class FirebaseExchangeTest {
                 b.repo.setPurchased(duplicate.id, true)
                 val history = b.repo.history.find(b.rows().single().currentPurchaseHistoryId!!)!!
                 val sets = b.db.productSetDao()
-                sets.save(ProductSet("set", "Обед", "обед", 1, 1))
-                sets.insertItems(listOf(ProductSetItem("i", "set", localId, "Картофель", null, null, null, 0)))
+                val setId = UUID.randomUUID().toString()
+                sets.save(ProductSet(setId, "Обед", "обед", 1, 1))
+                sets.insertItems(listOf(ProductSetItem(UUID.randomUUID().toString(), setId, localId, "Картофель", null, null, null, 0)))
                 b.db.voiceCorrectionDao().save(VoiceCorrection("ru", "картофл", "картофл", localId, 1, "r"))
                 b.repo.addItem("Молодая картошка")
                 a.connect(family)

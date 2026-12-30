@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 
 internal enum class SpeechProblem {
-    PermissionDenied, PermissionBlocked, ServiceMissing, LocalUnavailable, LanguageUnavailable,
+    PermissionDenied, PermissionBlocked, ServicePermission, ServiceMissing, LocalUnavailable, LanguageUnavailable,
     Network, Silence, Busy, Interrupted, Audio, Other,
 }
 
@@ -22,6 +22,8 @@ internal enum class SpeechPhase {
     val acceptsSpeech get() = this == Listening || this == Dictating
 }
 
+internal data class SpeechService(val packageName: String, val label: String?)
+
 internal data class SpeechState(
     val phase: SpeechPhase = SpeechPhase.Idle,
     val transcript: String = "",
@@ -29,6 +31,7 @@ internal data class SpeechState(
     val problem: SpeechProblem? = null,
     val canStop: Boolean = false,
     val continuous: Boolean = false,
+    val service: SpeechService? = null,
 ) {
     val active get() = phase != SpeechPhase.Idle && phase != SpeechPhase.Failed
 }
@@ -69,7 +72,7 @@ internal interface SpeechEvents {
     fun processing()
     fun result(text: String)
     fun result(alternatives: List<SpeechAlternative>) = result(alternatives.firstOrNull()?.text.orEmpty())
-    fun error(problem: SpeechProblem)
+    fun error(problem: SpeechProblem, service: SpeechService? = null)
 }
 
 internal class SpeechSession(
@@ -81,7 +84,6 @@ internal class SpeechSession(
     private val attemptTimeout: Long = 45_000,
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
     private val log: (String) -> Unit = {},
-    private val logging: () -> Boolean = { true },
 ) {
     private val mutableState = MutableStateFlow(SpeechState())
     val state = mutableState.asStateFlow()
@@ -184,10 +186,10 @@ internal class SpeechSession(
 
             override fun partial(text: String) {
                 if (!valid("partial") || text.isBlank()) return
-                traceAttempt("partial=$text")
+                traceAttempt("partial")
                 val clean = text.trim()
                 current.partial = uncommitted(clean, committed, newSpeechAfterSegment)
-                if (current.partial != clean) traceAttempt("partial already committed prefix removed; pending=${current.partial}")
+                if (current.partial != clean) traceAttempt("partial already committed prefix removed")
                 if (current.continuous && !current.stopping && !current.draining) setWatchdog(current, attemptTimeout)
                 val state = mutableState.value
                 val phase = if (state.phase == SpeechPhase.Listening) SpeechPhase.Dictating else state.phase
@@ -207,12 +209,12 @@ internal class SpeechSession(
             override fun segment(alternatives: List<SpeechAlternative>) {
                 val text = alternatives.firstOrNull()?.text.orEmpty()
                 if (!valid("segment") || text.isBlank()) return
-                traceAttempt("segment=$text" + latency(endOfSpeech) + hypotheses(alternatives))
+                traceAttempt("segment" + latency(endOfSpeech))
                 current.receivedSegment = true
                 committed += text.trim()
                 // A partial can already include words beyond the segment that just became final.
                 current.partial = afterPrefix(current.partial, text.trim()).orEmpty()
-                if (current.partial.isNotEmpty()) traceAttempt("segment committed prefix; pending=${current.partial}")
+                if (current.partial.isNotEmpty()) traceAttempt("segment committed prefix")
                 newSpeechAfterSegment = false
                 append(current, text, alternatives)
                 current.ended = false
@@ -241,7 +243,7 @@ internal class SpeechSession(
             override fun result(alternatives: List<SpeechAlternative>) {
                 val text = alternatives.firstOrNull()?.text.orEmpty()
                 if (!valid("final")) return
-                traceAttempt("final=$text" + latency(endOfSpeech) + hypotheses(alternatives))
+                traceAttempt("final" + latency(endOfSpeech))
                 if (text.isBlank()) {
                     if (committed.isEmpty()) error(SpeechProblem.Silence) else endSegments()
                     return
@@ -270,10 +272,10 @@ internal class SpeechSession(
                 complete(current)
             }
 
-            override fun error(problem: SpeechProblem) {
+            override fun error(problem: SpeechProblem, service: SpeechService?) {
                 if (!valid("error $problem")) return
                 traceAttempt("error=$problem" + latency(endOfSpeech))
-                recover(current, problem, problem in retryable)
+                recover(current, problem, problem in retryable, service)
             }
         })
     }
@@ -291,12 +293,14 @@ internal class SpeechSession(
         attempt?.stop()
     }
 
-    private fun recover(current: Dictation, problem: SpeechProblem, retry: Boolean) {
+    private fun recover(
+        current: Dictation, problem: SpeechProblem, retry: Boolean, service: SpeechService? = null,
+    ) {
         current.lastTerminal = now()
         closeAttempt()
         preservePartial(current)
         if (current.stopping || !current.continuous || !retry || ++current.errors > 2) {
-            finish(current, problem)
+            finish(current, problem, service = service)
         } else {
             scheduleNext(current, "retry $problem", retryDelay(problem, current.errors))
         }
@@ -378,10 +382,6 @@ internal class SpeechSession(
         }
     }
 
-    private fun hypotheses(results: List<SpeechAlternative>): String = if (logging()) {
-        " hypotheses=" + results.joinToString { "${it.text} confidence=${it.confidence}" }
-    } else ""
-
     // Ordinary terminal callbacks can contain text already delivered in segment callbacks.
     // Compare whole tokens to accommodate punctuation and whitespace used by different providers.
     private fun uncommitted(text: String, committed: List<String>, newSpeech: Boolean): String {
@@ -407,13 +407,15 @@ internal class SpeechSession(
 
     private fun preservePartial(current: Dictation) {
         if (current.partial.isBlank()) return
-        trace(current, "preserved pending partial=${current.partial}")
+        trace(current, "preserved pending partial")
         append(current, current.partial)
         current.partial = ""
         current.partialPreserved = true
     }
 
-    private fun finish(current: Dictation, problem: SpeechProblem? = null, keepPartial: Boolean = false) {
+    private fun finish(
+        current: Dictation, problem: SpeechProblem? = null, keepPartial: Boolean = false, service: SpeechService? = null,
+    ) {
         if (run !== current) return
         run = null
         nextAttempt?.cancel()
@@ -421,11 +423,11 @@ internal class SpeechSession(
         closeAttempt()
         if (keepPartial) preservePartial(current)
         val text = transcript(current)
-        val visibleProblem = problem.takeUnless { current.stopping ||
+        val visibleProblem = problem.takeUnless { current.stopping && it != SpeechProblem.ServicePermission ||
             text.isNotBlank() && it == SpeechProblem.Silence }
-        trace(current, "finish problem=$problem shown=$visibleProblem accumulated=$text")
+        trace(current, "finish problem=$problem shown=$visibleProblem")
         mutableState.value = if (visibleProblem == null) SpeechState()
-            else SpeechState(SpeechPhase.Failed, problem = visibleProblem)
+            else SpeechState(SpeechPhase.Failed, problem = visibleProblem, service = service)
         if (text.isNotBlank()) {
             onDraft(SpeechDraft(text, current.options, current.continuous || problem != null || current.partialPreserved,
                 current.fragments.toList(), current.variants.toList()))

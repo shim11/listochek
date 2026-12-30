@@ -26,7 +26,7 @@ internal suspend fun SyncStore.withPendingRenames(aliases: List<UserAlias>): Lis
             val newKey = itemNameKey(change.getString("name"))
             if (newKey == oldKey) continue
             visible.remove(id to newKey)
-            visible.putIfAbsent(id to oldKey, UserAlias(oldKey, id, name))
+            visible.getOrPut(id to oldKey) { UserAlias(oldKey, id, name) }
         }
     }
     return visible.values.toList()
@@ -50,10 +50,12 @@ internal class CatalogChanges private constructor(
 
     suspend fun enqueue(
         store: SyncStore, profile: Profile, before: CatalogChanges? = null, initial: Boolean = before == null,
+        required: Set<String> = emptySet(),
     ) {
         val changes = mutableListOf<JSONObject>()
         val privateIds = store.privateProducts().toSet()
-        val newlyShared = mutableSetOf<String>()
+        val newlyShared = privateIds.intersect(required).toMutableSet()
+        for (id in newlyShared) store.share(id)
         if (before != null) {
             for (id in privateIds) {
                 val current = preferences[id] ?: (null to null)
@@ -74,10 +76,10 @@ internal class CatalogChanges private constructor(
         }
         fun change(kind: String, id: String) = JSONObject().put("kind", kind).put("id", id)
         for ((id, name) in categories) {
-            if (before?.categories?.get(id) != name) changes += change("category", id).put("name", name)
+            if (before?.categories?.get(id) != name && (required.isEmpty() || before != null)) changes += change("category", id).put("name", name)
         }
         for ((id, name) in products) {
-            if (id in excluded) continue
+            if (id in excluded || required.isNotEmpty() && before == null && id !in required) continue
             val old = before?.products?.get(id)
             if (id in newlyShared || old != name) {
                 changes += change("product", id).put("name", name)
@@ -85,7 +87,7 @@ internal class CatalogChanges private constructor(
             }
         }
         for (id in preferences.keys + before?.preferences.orEmpty().keys) {
-            if (id in excluded) continue
+            if (id in excluded || required.isNotEmpty() && before == null && id !in required) continue
             val old = before?.preferences?.get(id)
             val current = preferences[id]
             val patch = change("preference", id)
@@ -100,7 +102,7 @@ internal class CatalogChanges private constructor(
             if (pair !in aliases) changes += change("alias", pair.first).put("name", name).put("remove", true)
         }
         for ((pair, name) in aliases) {
-            if (pair.first !in excluded && before?.aliases?.get(pair) != name) {
+            if ((required.isEmpty() || before != null || pair.first in required) && pair.first !in excluded && before?.aliases?.get(pair) != name) {
                 changes += change("alias", pair.first).put("name", name).put("remove", false)
             }
         }

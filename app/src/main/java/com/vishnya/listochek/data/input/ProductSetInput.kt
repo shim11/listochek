@@ -15,18 +15,19 @@ internal class ProductSetIndex(sets: List<ProductSetTemplate>) {
     private val names = sets.flatMap { set ->
         (listOf(set.set.name) + set.aliases.map { it.name }).map { VoiceName(set.set.id, it) }
     }
-    private val keys = names.associateBy { itemNameKey(it.term) }
+    private val keys = names.groupBy { itemNameKey(it.term) }
     private val voiceIndex by lazy { VoiceNameIndex(names) }
     val maxNameWords = keys.keys.maxOfOrNull { it.count { char -> char == ' ' } + 1 } ?: 1
 
     fun contains(id: String) = id in templates
     fun byId(id: String, correction: VoiceCorrection? = null) = templates[id]?.let { SetMatch(it, correction) }
-    fun exact(text: String) = keys[itemNameKey(text)]?.let { byId(it.productId) }
+    fun exact(text: String) = keys[itemNameKey(text)].orEmpty().mapNotNull { byId(it.productId) }
+        .distinctBy { it.template.set.id }
     fun suggest(text: String, limit: Int = 5): List<ProductSetTemplate> {
         val query = itemNameKey(text)
         if (query.isEmpty()) return emptyList()
         return keys.entries.asSequence().filter { it.key.startsWith(query) }
-            .sortedBy { if (it.key == query) 0 else 1 }.map { it.value.productId }
+            .sortedBy { if (it.key == query) 0 else 1 }.flatMap { it.value.asSequence().map(VoiceName::productId) }
             .distinct().take(limit).map(templates::getValue).toList()
     }
 

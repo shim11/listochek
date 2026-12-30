@@ -3,7 +3,8 @@ import { getApp } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 
-import { catalogExchange, validateCatalog } from "./catalog";
+import { catalogExchange, validateCatalog, userId } from "./catalog";
+import { setsExchange, validateSets } from "./sets";
 
 const maxItems = 200;
 const maxSnapshotBytes = 900 * 1024;
@@ -157,7 +158,9 @@ export const familySync = onCall({
   if (!uid) throw new HttpsError("unauthenticated", "Sign in required");
   if (uid.includes("/") || uid === "." || uid === ".." || request.rawRequest.rawBody.length > 256*1024) invalid();
   const catalog = request.data?.protocol === 3;
-  const ops = catalog ? [] : validate(request.data);
+  const sets = request.data?.protocol === 4;
+  const ops = catalog || sets ? [] : validate(request.data);
+  if (sets) validateSets(request.data);
   if (catalog) validateCatalog(request.data);
   const {familyId, membershipId, protocol, clientId, sequence} = request.data;
   const sequenced = protocol === 2;
@@ -167,11 +170,11 @@ export const familySync = onCall({
   const db = getFirestore();
   const demo = process.env.FUNCTIONS_EMULATOR === "true" &&
     getApp().options.projectId === "demo-listochek" && process.env.LISTOCHEK_TEST_PILOT !== "true";
-  if (!demo && ((!catalog && protocol !== 2) || request.auth?.token.firebase.sign_in_provider !== "google.com"))
+  if (!demo && ((!catalog && !sets && protocol !== 2) || request.auth?.token.firebase.sign_in_provider !== "google.com"))
     throw new HttpsError("permission-denied", "Pilot access required");
   const family = db.doc("families/" + familyId);
   const state = family.collection("sync").doc("list");
-  const quota = db.collection(catalog ? "catalogQuotas" : "syncQuotas").doc(uid);
+  const quota = db.collection(catalog || sets ? "catalogQuotas" : "syncQuotas").doc(uid);
   const diagnostic = process.env.FUNCTIONS_EMULATOR === "true";
   const trace = diagnostic ? createHash("sha256").update(ops[0]?.operationId ?? clientId).digest("hex").slice(0, 12) : "";
   const started = Date.now();
@@ -198,6 +201,11 @@ export const familySync = onCall({
       if (demo) charge();
       return null;
     }
+    if (sets) {
+      const reply = await setsExchange(tx, family, uid, request.data, batchHash);
+      charge();
+      return reply;
+    }
     if (catalog) {
       const reply = await catalogExchange(tx, family, uid, request.data, batchHash);
       charge();
@@ -207,6 +215,8 @@ export const familySync = onCall({
     if (meta.exists && (meta.get("protocol") !== 1 || meta.get("initialized") !== true)) invalid();
     const catalogRevision = meta.exists ? meta.get("catalogRevision") ?? 0 :
       (await tx.get(family.collection("sync").doc("catalog"))).get("catalogRevision") ?? 0;
+    const setRevision = meta.exists ? meta.get("setRevision") ?? 0 :
+      (await tx.get(family.collection("sync").doc("sets"))).get("revision") ?? 0;
     // A client advances only after committing the previous reply locally.
     const checkpoint = sequenced ? await tx.get(family.collection("clients").doc(clientId)) : null;
     const previous = checkpoint?.get("sequence") ?? 0;
@@ -226,7 +236,7 @@ export const familySync = onCall({
     let eventRevision = meta.get("eventRevision") ?? 0;
     const ordered = () => [...rows.values()].sort((a,b) => a.order-b.order || a.id.localeCompare(b.id));
     const response = (revision: number, acknowledgements: unknown[]) =>
-      ({protocol, revision, eventRevision, catalogRevision, acknowledgements, items:ordered()});
+      ({protocol, revision, eventRevision, catalogRevision, setRevision, acknowledgements, items:ordered()});
     if (sequenced && sequence === previous) {
       if (checkpoint!.get("hash") !== batchHash) invalid();
       charge();
@@ -244,6 +254,25 @@ export const familySync = onCall({
         retired.set(doc.id, doc.get("alias"));
         if (doc.get("removed")) deleted.set(doc.id, doc);
       }
+    }
+    // A list mutation and product removal must conflict even when the list
+    // was empty at the start of both transactions. Include undo and legacy IDs.
+    const refs = new Set<string>();
+    for (const op of ops) {
+      for (const row of op.items ?? []) if (row.productId) refs.add(row.productId);
+      if (op.fields?.productId) refs.add(op.fields.productId);
+      if (op.type === "undo") for (const key of op.ids!) {
+        const product = deleted.get(key)?.get("removed")?.productId;
+        if (product) refs.add(product);
+      }
+    }
+    const unavailable = new Set<string>();
+    const records = family.collection("catalogRecords");
+    for (const id of refs) {
+      if (!userId.test(id)) continue;
+      const source = (await tx.get(records.doc("product-"+id))).data();
+      const product = source?.redirect ? (await tx.get(records.doc("product-"+source.redirect))).data() : source;
+      if (product?.deleted) unavailable.add(id);
     }
     // A delayed delivery must not take the still available sequence after space is freed.
     const cancelled: string[] = checkpoint?.get("cancelled") ?? [];
@@ -311,6 +340,10 @@ export const familySync = onCall({
         let order = Math.min(0, ...Array.from(rows.values(), r => r.order)) - op.items.length;
         if (!Number.isSafeInteger(order)) capacity();
         for (const candidate of [...op.items].sort((a,b) => a.order-b.order)) {
+          if (candidate.productId && unavailable.has(candidate.productId)) {
+            ignored.push(candidate.id);
+            continue;
+          }
           if (retired.has(candidate.id)) {
             const alias = retired.get(candidate.id);
             if (alias && rows.has(alias)) aliases[candidate.id] = alias;
@@ -358,7 +391,7 @@ export const familySync = onCall({
           const doc = deleted.get(key);
           const fresh = op.fresh![index];
           const row: Row | undefined = doc?.get("removed");
-          if (!row || doc!.get("alias") !== null || doc!.get("uid") !== uid ||
+          if (!row || (row.productId && unavailable.has(row.productId)) || doc!.get("alias") !== null || doc!.get("uid") !== uid ||
               doc!.get("membershipId") !== membershipId || doc!.get("clientId") !== clientId ||
               doc!.get("source") !== op.source || rows.has(fresh) || retired.has(fresh) ||
               rows.size >= maxItems || [...rows.values()].some(other => compatible(other,row) ||
@@ -392,6 +425,8 @@ export const familySync = onCall({
           rows.delete(row.id);
           changed.add(row.id);
           retire(row.id,null);
+        } else if (op.fields?.productId && unavailable.has(op.fields.productId)) {
+          ignored.push(op.id!);
         } else update(row,op.fields!,true);
       }
       const ack = {operationId:op.operationId, revision, aliases, ignored};
@@ -403,7 +438,8 @@ export const familySync = onCall({
       const snapshot = JSON.stringify(ordered());
       if (Buffer.byteLength(snapshot) > maxSnapshotBytes) capacity();
       if (checkpoint) tx.set(checkpoint.ref, {uid, membershipId, sequence, hash:batchHash, acknowledgements});
-      tx.set(state, {protocol:1, initialized:true, revision, eventRevision, catalogRevision, snapshot, updatedAt:FieldValue.serverTimestamp()}, {merge:true});
+      tx.set(state, {protocol:1, initialized:true, revision, eventRevision, catalogRevision, setRevision,
+        ...(sequenced ? {} : {legacyWriter:true}), snapshot, updatedAt:FieldValue.serverTimestamp()}, {merge:true});
       for (const key of changed) {
         const ref = family.collection("items").doc(key);
         const row = rows.get(key);

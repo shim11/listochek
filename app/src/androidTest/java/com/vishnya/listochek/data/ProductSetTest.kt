@@ -7,6 +7,7 @@ import com.vishnya.listochek.data.input.NewVoiceCorrection
 import com.vishnya.listochek.data.input.PurchaseAddition
 import com.vishnya.listochek.data.input.PurchaseDraftRow
 import com.vishnya.listochek.data.input.SetMatch
+import com.vishnya.listochek.data.input.ProductSetIndex
 import com.vishnya.listochek.data.input.ingredientRows
 import com.vishnya.listochek.data.local.ShoppingListDatabase
 import kotlinx.coroutines.flow.first
@@ -141,7 +142,18 @@ class ProductSetTest {
             val renamed = repository.observeProductSets().first().single()
             assertEquals(id, renamed.set.id)
             assertEquals(template.ingredients.single().id, renamed.ingredients.single().id)
-            assertEquals(template.aliases.single().id, renamed.aliases.single().id)
+            assertTrue(template.aliases.single() in renamed.aliases)
+            assertEquals(id, ProductSetIndex(listOf(renamed)).exact("  ЖУЖКА ").single().template.set.id)
+            assertEquals(ProductSetSaveResult.Saved, repository.saveProductSet(
+                ProductSetDraft(renamed).copy(name = "  ЖУЖКА  НА ЗАВТРА ")))
+            val normalized = repository.observeProductSets().first().single()
+            assertEquals(renamed.aliases.toSet(), normalized.aliases.toSet())
+            assertEquals(ProductSetSaveResult.Saved, repository.saveProductSet(
+                ProductSetDraft(normalized).copy(name = "Жужка")))
+            val restored = repository.observeProductSets().first().single()
+            assertEquals(setOf("жужка дома", "жужка на завтра"), restored.aliases.map { it.nameKey }.toSet())
+            assertEquals(ProductSetSaveResult.Saved, repository.saveProductSet(
+                ProductSetDraft(restored).copy(name = "Жужка на завтра")))
         }
         open(name) { database ->
             val repository = ShoppingListRepository(database)

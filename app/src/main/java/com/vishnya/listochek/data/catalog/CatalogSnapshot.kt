@@ -46,6 +46,9 @@ internal class CatalogSnapshot(
     fun isUserCategory(id: String?) = id in categoriesById && id !in categoryTerms
     private val usersById = users.associateBy { it.id }
     private val usersByName = users.associateBy { itemNameKey(it.name) }
+    fun userProducts() = usersById.keys.map { id -> id to requireNotNull(inputLabel(id)) }
+        .sortedBy { itemNameKey(it.second) }
+
     fun exactUser(name: String) = usersByName[itemNameKey(name)]?.id
     private val aliasesByProduct = aliases.groupBy { it.productId }
     private val aliasesByName = aliases.groupBy { it.nameKey }
